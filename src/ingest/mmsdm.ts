@@ -16,6 +16,8 @@ const sqlLit = (s: string) => `'${s.replace(/'/g, "''")}'`;
 
 /** MMS table name → our data folder. */
 export const TABLE_DIRS: Record<string, string> = {
+  BIDDAYOFFER: 'biddayoffer',
+  BIDPEROFFER_D: 'bidperoffer_d',
   DISPATCHPRICE: 'dispatch_price',
   DISPATCHREGIONSUM: 'dispatch_regionsum',
   DISPATCHINTERCONNECTORRES: 'dispatch_interconnectorres',
@@ -27,6 +29,7 @@ export const TABLE_DIRS: Record<string, string> = {
   SPDCONNECTIONPOINTCONSTRAINT: 'spdconnectionpointconstraint',
   SPDINTERCONNECTORCONSTRAINT: 'spdinterconnectorconstraint',
   SPDREGIONCONSTRAINT: 'spdregionconstraint',
+  MARKETNOTICEDATA: 'marketnoticedata',
 };
 
 export function mmsdmDataDir(year: number, month: number) {

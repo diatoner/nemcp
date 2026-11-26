@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { instance, query } from '../core/db.js';
 import { completenessCaveats, coverage, freshness, freshnessCaveats } from '../core/meta.js';
 import {
-  DATA, distributionSql, extremeDaysSql, genByFuelSql, genByUnitSql, lookupUnitSql, MIN_TAIL_N, pricesSql, regionSummarySql,
+  DATA, distributionSql, extremeDaysSql, genByFuelSql, genByUnitSql, lookupUnitSql, marketNoticesSql, MIN_TAIL_N, pricesSql, regionSummarySql,
 } from '../core/queries.js';
 import { TIME_CONVENTION, toUtcSql } from '../core/time.js';
 import { ingestFeed } from '../ingest/ingest.js';
@@ -15,6 +15,7 @@ import {interconnectorsSql} from '../core/queries.js';
 import { loadConstraints } from '../core/constraints.js';
 import { explainInterval } from '../core/explain.js';
 import { priceRunsSql, violationsSql } from '../core/queries.js';
+import { ingestNotices } from '../ingest/notices.js';
 
 const REGIONS = ['NSW1', 'QLD1', 'SA1', 'TAS1', 'VIC1'] as const;
 const MAX_ROWS = 2000;
@@ -397,6 +398,46 @@ server.registerTool(
   },
 );
 
+server.registerTool(
+  'get_market_notices',
+  {
+    title: 'AEMO market notices',
+    description:
+      'AEMO market notices in a window: Lack of Reserve (LOR) warnings, directions, interventions, ' +
+      'non-credible contingencies (trips), price adjustments. Filter by type and/or text (e.g. region "SA").',
+    inputSchema: {
+      ...range,
+      type: z.string().optional().describe('e.g. RESERVE, DIRECTION, INTER-REGIONAL TRANSFER, NON-CONFORMANCE, PRICES SUBJECT TO REVIEW'),
+      query: z.string().optional().describe('Text to match in the title or body, e.g. "South Australia", "Heywood", "LOR2"'),
+      n: z.number().int().min(1).max(200).default(50),
+      region: z.enum(REGIONS).optional().describe('Notices mentioning this region'),
+    },
+  },
+  async ({ from, to, type, query: q, n, region }) => {
+    if (!(await exists(join(DATA, 'marketnoticedata')))) {
+      return respond({ rows: [], caveats: ['Market notices not loaded: pnpm backfill --tables=MARKETNOTICEDATA --from=YYYY-MM --to=YYYY-MM'] });
+    }
+    const rows = await query(marketNoticesSql(n, !!type, !!region), {
+      from: toUtcSql(from), to: toUtcSql(to),
+      ...(type ? { type: `%${type}%` } : {}),
+      ...(region ? { region } : {}),
+      q: q ? `%${q}%` : '',
+    });
+    return respond({
+      from, to, type: type ?? null, query: q ?? null, rows,
+      caveats: [
+        'effective_nem is when the notice takes effect (NEM time); notices are often issued earlier or later.',
+        'Notice text is AEMO\'s own wording, truncated to 1,500 characters.',
+        ...(rows.length === n ? [`Showing the first ${n}; narrow the window or filter.`] : []),
+        ...(rows.length === 0 ? ['No notices matched (or the archive does not cover this window; call get_coverage).'] : []),
+        'created_nem is the notice creation time, assumed to be NEM time (UTC+10).',
+        'regions are inferred from region codes in the title/text; a notice can mention several.',
+        'Coverage: NEMWeb keeps about two months of notices; older events may have none.',
+      ],
+    }, to);
+  },
+);
+
 await server.connect(new StdioServerTransport());
 console.error('nem-mcp running on stdio');
 
@@ -414,6 +455,8 @@ if (process.env.NEM_INGEST === '1') {
         const n = await ingestFeed(conn, feed, limit);
         if (n) console.error(`ingest ${feed}: ${n} new file(s)`);
       }
+      const notices = await ingestNotices(conn, 50);
+      if (notices) console.error(`ingest notices: ${notices} new`);
     } catch (err) {
       console.error('ingest error:', err);
     } finally {

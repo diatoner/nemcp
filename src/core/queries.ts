@@ -453,3 +453,25 @@ export function genByUnitSql(n: number, withFuel: boolean) {
     ORDER BY abs(sum(mw)) DESC
     LIMIT ${Math.trunc(n)}`;
 }
+
+export function marketNoticesSql(n: number, withType: boolean, withRegion: boolean) {
+  return `
+    WITH m AS (
+      SELECT DISTINCT ON (NOTICEID) *, try_strptime(EFFECTIVEDATE, '%Y/%m/%d %H:%M:%S') AS eff_nem
+      FROM ${pq('marketnoticedata')}
+      ORDER BY NOTICEID, LASTCHANGED DESC
+    )
+    SELECT NOTICEID AS notice_id, TYPEID AS type_id, NOTICETYPE AS notice_type,
+           strftime(eff_nem, '%Y-%m-%d %H:%M') AS created_nem,
+           EXTERNALREFERENCE AS title, REGIONS AS regions,
+           CONSTRAINT_SETS AS constraint_sets, RELATED_NOTICE_IDS AS related_notice_ids,
+           left(REASON, 1500) AS text, SOURCE_URL AS source_url
+    FROM m
+    WHERE eff_nem >  ($from::TIMESTAMP + INTERVAL 10 HOUR)
+      AND eff_nem <= ($to::TIMESTAMP + INTERVAL 10 HOUR)
+      ${withType ? 'AND (TYPEID ILIKE $type OR NOTICETYPE ILIKE $type)' : ''}
+      ${withRegion ? "AND list_contains(string_split(REGIONS, ','), $region)" : ''}
+      AND ($q = '' OR EXTERNALREFERENCE ILIKE $q OR REASON ILIKE $q)
+    ORDER BY eff_nem
+    LIMIT ${Math.trunc(n)}`;
+}

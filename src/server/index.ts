@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { instance, query } from '../core/db.js';
 import { completenessCaveats, coverage, freshness, freshnessCaveats } from '../core/meta.js';
 import {
-  DATA, distributionSql, extremeDaysSql, genByFuelSql, genByUnitSql, lookupUnitSql, marketNoticesSql, MIN_TAIL_N, pricesSql, regionSummarySql,
+  DATA, distributionSql, extremeDaysSql, genByFuelSql, genByUnitSql, lookupUnitSql, marketNoticesSql, MIN_TAIL_N, pricesSql, regionsAtSql, regionSummarySql,
 } from '../core/queries.js';
 import { TIME_CONVENTION, toUtcSql } from '../core/time.js';
 import { ingestFeed } from '../ingest/ingest.js';

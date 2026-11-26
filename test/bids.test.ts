@@ -141,10 +141,10 @@ describe('explain_interval bid findings', () => {
     const facts = ev.findings.map((f) => f.fact);
     for (const f of facts) console.log('  •', f);
     expect(facts[0]).toMatch(/excluding wind and solar: 350 MW available from 2 units; 350 MW priced below the \$19,441\/MWh price and 300 MW at \$5,000\/MWh or more/);
-    expect(facts.join('\n')).toMatch(/GAS1: 200 MW fewer at ≤\$300\/MWh, 200 MW more at ≥\$5,000\/MWh; last rebid 18:42 "1842A PLANT LIMIT/);
+    expect(facts.join('\n')).toMatch(/GAS1: 200 MW fewer at ≤\$300\/MWh, 200 MW more at ≥\$5,000\/MWh; rebid in effect 18:42 "1842A PLANT LIMIT/);
     expect(JSON.stringify(ev.rebids)).not.toMatch(/source_url"/);
     expect(facts.join('\n')).toMatch(/BAT1: availability down 100 MW/);
-    expect(facts.join('\n')).toMatch(/1 unit\(s\) in SA1 rebid energy offers in the 2 hours before/);
+    expect(facts.join('\n')).toMatch(/1 unit\(s\) in SA1 rebid energy offers in the 2 hours before dispatch/);
     expect(ev.missing).toEqual([]);
   });
 

@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { instance, query } from '../core/db.js';
 import { completenessCaveats, coverage, freshness, freshnessCaveats } from '../core/meta.js';
 import {
-  DATA, distributionSql, extremeDaysSql, genByFuelSql, genByUnitSql, lookupUnitSql, marketNoticesSql, MIN_TAIL_N, pricesSql, regionsAtSql, regionSummarySql,
+  DATA, distributionSql, extremeDaysSql, genByFuelSql, genByUnitSql, lookupUnitSql, marketNoticesSql, MIN_TAIL_N, pq, pricesSql, regionsAtSql, regionSummarySql,
 } from '../core/queries.js';
 import { TIME_CONVENTION, toUtcSql } from '../core/time.js';
 import { ingestFeed } from '../ingest/ingest.js';
@@ -15,7 +15,7 @@ import {interconnectorsSql} from '../core/queries.js';
 import { loadConstraints } from '../core/constraints.js';
 import { explainInterval } from '../core/explain.js';
 import { priceRunsSql, violationsSql } from '../core/queries.js';
-import { bidsLoaded, hasEntryType, loadOffers, loadRebids, nearPrice, offerChanges, toStack } from '../core/bids.js';
+import { bidsLoaded, hasEntryType, isVariable, loadOffers, loadRebids, nearPrice, offerChanges, toStack } from '../core/bids.js';
 import { ingestNotices } from '../ingest/notices.js';
 
 const REGIONS = ['NSW1', 'QLD1', 'SA1', 'TAS1', 'VIC1'] as const;
@@ -506,8 +506,11 @@ server.registerTool(
       body.stack = toStack(o.now);
       body.stack_excluding_wind_solar = toStack(o.now, (u) => !isVariable(u));
       if (o.then) body.stack_hour_earlier = toStack(o.then);
-      body.top_units = o.now.filter(keep).slice(0, n);
-      body.units_total = o.now.filter(keep).length;
+      // Firm units first: wind and solar bid availability is capped at their forecast in dispatch.
+      const listed = o.now.filter(keep);
+      body.top_units = listed.filter((u) => !isVariable(u)).slice(0, n);
+      body.top_wind_solar = listed.filter(isVariable).slice(0, Math.min(n, 10));
+      body.units_total = listed.length;
       if (o.then) body.offer_changes = offerChanges(o.now, o.then).slice(0, n);
       if (rrp !== null) body.offers_near_price = nearPrice(o.now, rrp).slice(0, n);
     } else {
@@ -545,8 +548,15 @@ server.registerTool(
     const rows = await loadRebids({ region, duid, includeDaily: include_daily, n: n + 1 }, fromMs, toMs);
     const truncated = rows.length > n;
     const shown = rows.slice(0, n);
-    const perUnit = Object.entries(shown.reduce<Record<string, number>>((m, r) => ((m[String(r.duid)] = (m[String(r.duid)] ?? 0) + 1), m), {}))
-      .sort((a, b) => b[1] - a[1]).slice(0, 15).map(([d, c]) => ({ duid: d, rebids: c }));
+    // A bidirectional unit's rebid has a GEN and a LOAD row with the same time: count it once.
+    const perUnitMap = new Map<string, Set<string>>();
+    for (const r of shown) {
+      const k = String(r.duid);
+      if (!perUnitMap.has(k)) perUnitMap.set(k, new Set());
+      perUnitMap.get(k)!.add(String(r.offered_nem));
+    }
+    const perUnit = [...perUnitMap].map(([d, times]) => ({ duid: d, rebids: times.size }))
+      .sort((a, b) => b.rebids - a.rebids).slice(0, 15);
     const caveats = [
       'offered_nem is when the bid was submitted (NEM time); a rebid only affects intervals after it.',
       'explanation, rebid_category and the event/aware/decision times are provided by the participant and not validated by AEMO.',
@@ -554,6 +564,7 @@ server.registerTool(
       'Bids are published the day after, so the most recent day is not available.',
     ];
     if (!(await hasEntryType()) && !include_daily) caveats.push('ENTRYTYPE not in the loaded data, so daily bids could not be filtered out.');
+    caveats.push('rows has one row per direction: a battery rebid appears as a GEN and a LOAD row. rebids_by_unit counts each rebid once.');
     if (truncated) caveats.push(`Showing the first ${n} in time order; narrow the window or filter by region or duid.`);
     if (!rows.length) caveats.unshift('No rebids in this window (or bids are not loaded for these days).');
     const source_urls = [...new Set(shown.map((r) => String(r.source_url)))];

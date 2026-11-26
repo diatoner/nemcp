@@ -250,10 +250,13 @@ export async function bidEvidence(region: string, end: number, rrp: number) {
   const findings: Finding[] = [];
   const missing: string[] = [];
 
-  // Rebids submitted in the 2 hours up to the interval end (a rebid can only affect intervals after it).
-  // Newest first, so a busy window never drops the rebids closest to the interval.
-  const REBID_CAP = 2000;
-  const rebidRows = await loadRebids({ region, n: REBID_CAP, latest: true }, end - 2 * 3_600_000, end);
+  // Rebids submitted in the 2 hours before dispatch ran for this interval (at its start, end − 5 min);
+  // anything later can only affect later intervals. Newest first, so a busy window never drops the closest ones.
+  // A bidirectional unit's rebid has a GEN and a LOAD row with the same time: count it once.
+  const REBID_CAP = 4000;
+  const dispatchMs = end - 300_000;
+  const rebidRows = (await loadRebids({ region, n: REBID_CAP, latest: true }, dispatchMs - 2 * 3_600_000, dispatchMs))
+    .filter((r, i, a) => i === 0 || !(a[i - 1].duid === r.duid && a[i - 1].offered_nem === r.offered_nem));
   const rebidBy = new Map<string, Row[]>();
   for (const r of rebidRows) {
     const k = String(r.duid);
@@ -288,9 +291,13 @@ export async function bidEvidence(region: string, end: number, rrp: number) {
         const firmCh = all.filter((c) => !VARIABLE.has(String(c.fuel_group)));
         offer_changes = all.slice(0, 20);
         const describe = (c: (typeof all)[number], parts: string[]) => {
-          const rb = rebidBy.get(c.duid)?.at(-1);
+          // The bid version applied to this interval (BIDPEROFFER_D's offer time), else the last rebid before dispatch.
+          const applied = c.offer_in_effect ? String(c.offer_in_effect).replace(/\//g, '-').slice(0, 19) : null;
+          const rows = rebidBy.get(c.duid) ?? [];
+          const rb = rows.find((r) => r.offered_nem === applied) ?? rows.at(-1);
+          const label = rb && rb.offered_nem === applied ? 'rebid in effect' : 'last rebid before dispatch';
           return `${c.duid}${c.station_name ? ` (${c.station_name})` : ''}: ${parts.filter(Boolean).join(', ')}` +
-            (rb ? `; last rebid ${String(rb.offered_nem).slice(11, 16)}${rb.explanation ? ` "${clip(rb.explanation)}"` : ''}` : '');
+            (rb ? `; ${label} ${String(rb.offered_nem).slice(11, 16)}${rb.explanation ? ` "${clip(rb.explanation)}"` : ''}` : '');
         };
         const withdrew = firmCh.filter((c) => c.cheap_change_mw <= -20 || c.high_change_mw >= 20 || c.maxavail_change_mw <= -20);
         if (withdrew.length) {
@@ -338,7 +345,7 @@ export async function bidEvidence(region: string, end: number, rrp: number) {
       .filter((r, i, a) => a.findIndex((x) => x.duid === r.duid) === i)
       .slice(0, 5);
     findings.push({
-      fact: `${rebids!.units} unit(s) in ${region} rebid energy offers in the 2 hours before this interval: ${rebidRows.length} rebid(s)${capped}, ` +
+      fact: `${rebids!.units} unit(s) in ${region} rebid energy offers in the 2 hours before dispatch for this interval: ${rebidRows.length} rebid(s)${capped}, ` +
         `${vreCount} of them by wind and solar. Latest from other units: ` +
         (latest.length
           ? latest.map((r) => `${r.duid} at ${String(r.offered_nem).slice(11, 16)}` +
@@ -348,7 +355,7 @@ export async function bidEvidence(region: string, end: number, rrp: number) {
       evidence: ['rebids'],
     });
   } else if (await bidDayLoaded(end)) {
-    findings.push({ fact: `No energy rebids by ${region} units in the 2 hours before this interval.`, evidence: ['rebids'] });
+    findings.push({ fact: `No energy rebids by ${region} units in the 2 hours before dispatch for this interval.`, evidence: ['rebids'] });
   } else {
     missing.push('Rebids: BIDDAYOFFER is not loaded for this trading day.');
   }

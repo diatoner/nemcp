@@ -116,6 +116,13 @@ describe('rebids', () => {
     expect(rows[0].rebid_category).toBe('P');
   });
 
+  it('keeps the newest rebids when capped', async () => {
+    const rows = await loadRebids({ duid: 'GAS1', includeDaily: true, n: 1, latest: true }, END - 48 * 3_600_000, END);
+    expect(rows.map((r) => r.entry_type)).toEqual(['REBID']);
+    const oldest = await loadRebids({ duid: 'GAS1', includeDaily: true, n: 1 }, END - 48 * 3_600_000, END);
+    expect(oldest.map((r) => r.entry_type)).toEqual(['DAILY']);
+  });
+
   it('includes daily bids when asked', async () => {
     const rows = await loadRebids({ duid: 'GAS1', includeDaily: true, n: 50 }, END - 48 * 3_600_000, END);
     expect(rows.map((r) => r.entry_type)).toEqual(['DAILY', 'REBID']);
@@ -133,8 +140,9 @@ describe('explain_interval bid findings', () => {
     const ev = await bidEvidence('SA1', END, 19_441);
     const facts = ev.findings.map((f) => f.fact);
     for (const f of facts) console.log('  •', f);
-    expect(facts[0]).toMatch(/350 MW available from 2 scheduled units; 350 MW priced below the \$19,441\/MWh price and 300 MW at \$5,000\/MWh or more/);
-    expect(facts.join('\n')).toMatch(/GAS1: 200 MW fewer at ≤\$300\/MWh, 200 MW more at ≥\$5,000\/MWh; rebid 18:42 "1842A PLANT LIMIT/);
+    expect(facts[0]).toMatch(/excluding wind and solar: 350 MW available from 2 units; 350 MW priced below the \$19,441\/MWh price and 300 MW at \$5,000\/MWh or more/);
+    expect(facts.join('\n')).toMatch(/GAS1: 200 MW fewer at ≤\$300\/MWh, 200 MW more at ≥\$5,000\/MWh; last rebid 18:42 "1842A PLANT LIMIT/);
+    expect(JSON.stringify(ev.rebids)).not.toMatch(/source_url"/);
     expect(facts.join('\n')).toMatch(/BAT1: availability down 100 MW/);
     expect(facts.join('\n')).toMatch(/1 unit\(s\) in SA1 rebid energy offers in the 2 hours before/);
     expect(ev.missing).toEqual([]);

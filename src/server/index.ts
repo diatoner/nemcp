@@ -491,7 +491,11 @@ server.registerTool(
       caveats.unshift(`No offers found for trading day ${o.trading_day}. Bids for that month may not be backfilled yet, ` +
         'or the unit/region had no energy offers. Call get_coverage for dispatch data; bid data has no coverage tool yet.');
     }
-    caveats.push('cheap_mw: bands ≤ $300/MWh; high_mw: bands ≥ $5,000/MWh; below_price_mw: bands below the regional price.');
+    caveats.push(
+      'cheap_mw: bands ≤ $300/MWh; high_mw: bands ≥ $5,000/MWh; below_price_mw: bands below the regional price.',
+      'Wind and solar offer at their bid availability, often far above what dispatch allows them (their forecast), ' +
+        'so stack_excluding_wind_solar is the better measure of firm supply.',
+    );
 
     const body: Record<string, unknown> = {
       units: { '*_mw': 'MW', price: '$/MWh' },
@@ -500,6 +504,7 @@ server.registerTool(
     };
     if (region) {
       body.stack = toStack(o.now);
+      body.stack_excluding_wind_solar = toStack(o.now, (u) => !isVariable(u));
       if (o.then) body.stack_hour_earlier = toStack(o.then);
       body.top_units = o.now.filter(keep).slice(0, n);
       body.units_total = o.now.filter(keep).length;
@@ -551,7 +556,9 @@ server.registerTool(
     if (!(await hasEntryType()) && !include_daily) caveats.push('ENTRYTYPE not in the loaded data, so daily bids could not be filtered out.');
     if (truncated) caveats.push(`Showing the first ${n} in time order; narrow the window or filter by region or duid.`);
     if (!rows.length) caveats.unshift('No rebids in this window (or bids are not loaded for these days).');
-    return respond({ from, to, region: region ?? null, duid: duid ?? null, rebids_by_unit: perUnit, rows: shown, truncated, caveats }, to);
+    const source_urls = [...new Set(shown.map((r) => String(r.source_url)))];
+    const rowsOut = shown.map(({ source_url: _s, ...r }) => r);
+    return respond({ from, to, region: region ?? null, duid: duid ?? null, rebids_by_unit: perUnit, rows: rowsOut, truncated, source_urls, caveats }, to);
   },
 );
 

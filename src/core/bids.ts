@@ -180,8 +180,8 @@ export const PRICE_BUCKETS = [
 ];
 
 /** Supply curve: MW offered per price bucket, with cumulative MW. GEN side only. */
-function toStack(units: UnitOffer[]) {
-  const gen = units.filter((u) => u.side === 'GEN');
+function toStack(units: UnitOffer[], keep: (u: UnitOffer) => boolean = () => true) {
+  const gen = units.filter((u) => u.side === 'GEN' && keep(u));
   let cum = 0;
   const curve = PRICE_BUCKETS.map((b) => {
     const mw = gen.reduce((s, u) => s + u.bands.filter((x) => x.price >= b.lo && x.price < b.hi).reduce((t, x) => t + x.mw, 0), 0);
@@ -250,7 +250,7 @@ export { toStack, nearPrice };
 
 // ---------- Rebids ----------
 
-export interface RebidFilter { region?: string; duid?: string; includeDaily?: boolean; n: number }
+export interface RebidFilter { region?: string; duid?: string; includeDaily?: boolean; n: number; latest?: boolean }
 
 /** Bid versions submitted in (from, to] NEM time, newest last. Rebids only unless includeDaily. */
 export async function rebidsSql(f: RebidFilter) {
@@ -286,7 +286,7 @@ export async function rebidsSql(f: RebidFilter) {
            replace(r.SOURCE_URL, '#', '%23') AS source_url
     FROM r LEFT JOIN u ON u.DUID = r.DUID
     WHERE ${where}
-    ORDER BY r.offer_ts, r.DUID
+    ORDER BY r.offer_ts ${f.latest ? 'DESC' : 'ASC'}, r.DUID
     LIMIT ${Math.trunc(f.n)}`;
 }
 
@@ -299,7 +299,31 @@ export async function loadRebids(f: RebidFilter, fromMs: number, toMs: number) {
   };
   if (f.region) params.region = f.region;
   if (f.duid) params.duid = f.duid;
-  return query(await rebidsSql(f), params);
+  const rows = await query(await rebidsSql(f), params);
+  return f.latest ? rows.reverse() : rows; // always oldest first
+}
+
+/** Wind and solar: bid availability is capped at their forecast (UIGF) in dispatch, so count them separately. */
+export const VARIABLE_FUELS = new Set(['wind', 'solar']);
+export const isVariable = (u: { fuel_group: string | null }) => VARIABLE_FUELS.has(String(u.fuel_group));
+
+/** Compact rebid summary for evidence packs: counts per unit, plus the latest rows without per-row URLs. */
+export function summariseRebids(rows: Row[], keepLatest = 20) {
+  const byUnit = new Map<string, { duid: string; fuel_group: unknown; rebids: number; last_nem: string }>();
+  for (const r of rows) {
+    const k = String(r.duid);
+    const e = byUnit.get(k) ?? { duid: k, fuel_group: r.fuel_group, rebids: 0, last_nem: '' };
+    e.rebids++; e.last_nem = String(r.offered_nem);
+    byUnit.set(k, e);
+  }
+  const strip = ({ source_url: _s, region: _r, ...rest }: Row) => rest;
+  return {
+    total: rows.length,
+    units: byUnit.size,
+    by_unit: [...byUnit.values()].sort((a, b) => b.rebids - a.rebids).slice(0, 15),
+    latest: rows.slice(-keepLatest).map(strip),
+    source_urls: [...new Set(rows.map((r) => String(r.source_url)))],
+  };
 }
 
 /** Whether any energy bid for this trading day is loaded (so "no rebids" means none, not "not loaded"). */

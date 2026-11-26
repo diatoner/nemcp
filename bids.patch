@@ -1,0 +1,840 @@
+From 4ed6f7dc13938797e6a4befa3f96c065020b6390 Mon Sep 17 00:00:00 2001
+From: nemcp <nemcp@local>
+Date: Thu, 26 Nov 2026 21:47:31 +1100
+Subject: [PATCH] Add get_bids, get_rebids and offer/rebid findings in
+ explain_interval
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01LkhNoSDQgacWd9YEyVZa3k
+---
+ src/core/bids.ts    | 315 ++++++++++++++++++++++++++++++++++++++++++++
+ src/core/explain.ts | 113 +++++++++++++++-
+ src/ingest/mmsdm.ts |  24 +++-
+ src/server/index.ts | 121 ++++++++++++++++-
+ test/bids.test.ts   | 149 +++++++++++++++++++++
+ 5 files changed, 716 insertions(+), 6 deletions(-)
+ create mode 100644 src/core/bids.ts
+ create mode 100644 test/bids.test.ts
+
+diff --git a/src/core/bids.ts b/src/core/bids.ts
+new file mode 100644
+index 0000000..c6cf50b
+--- /dev/null
++++ b/src/core/bids.ts
+@@ -0,0 +1,315 @@
++import { join } from 'node:path';
++import { exists } from '../ingest/write.js';
++import { query } from './db.js';
++import { DATA, pq } from './queries.js';
++
++/**
++ * Energy bids (offers) from MMSDM:
++ *  - BIDDAYOFFER: every accepted bid version per unit per trading day: 10 price bands, rebid explanation.
++ *    Price bands are fixed for a trading day once bids close the day before; rebids only move MW between bands.
++ *  - BIDPEROFFER_D: the MW per band and MAXAVAIL actually applied to each 5-minute dispatch interval.
++ * Both are loaded with BIDTYPE = 'ENERGY' only (see LOAD_WHERE in ingest/mmsdm.ts).
++ * All bid timestamps are NEM time (UTC+10), stored as 'YYYY/MM/DD HH:MM:SS' strings.
++ */
++
++type Row = Record<string, unknown>;
++const HOUR = 3_600_000;
++const OFFER_TS = (col: string) => `try_strptime(${col}, ['%Y/%m/%d %H:%M:%S', '%Y/%m/%d %H:%M:%S.%f'])`;
++
++export const CHEAP = 300;    // $/MWh: "cheap" bands
++export const HIGH = 5_000;   // $/MWh: "high-priced" bands
++export const NEAR_PRICE = 0.15; // relative tolerance for "offered near the price" (loss factors make it approximate)
++
++/** NEM-time string for an instant, in AEMO's format. */
++export const nemStr = (ms: number) => new Date(ms + 10 * HOUR).toISOString().slice(0, 19).replace('T', ' ').replace(/-/g, '/');
++/** NEM-time naive timestamp for DuckDB (compare with offer times). */
++export const nemSql = (ms: number) => new Date(ms + 10 * HOUR).toISOString().slice(0, 19).replace('T', ' ');
++/** Trading day (SETTLEMENTDATE in bid tables) of the interval ending at `endMs`: 04:05 → 04:00 next day. */
++export const tradingDay = (endMs: number) =>
++  `${new Date(endMs + 10 * HOUR - (4 * HOUR + 5 * 60_000)).toISOString().slice(0, 10).replace(/-/g, '/')} 00:00:00`;
++
++const has = (t: string) => exists(join(DATA, t));
++
++const colCache = new Map<string, Set<string>>();
++/** Column names of a loaded table (cached); AEMO adds columns over time, so optional ones are detected. */
++export async function columnsOf(table: string): Promise<Set<string>> {
++  if (!colCache.has(table)) {
++    const rows = await query(`DESCRIBE SELECT * FROM ${pq(table)}`);
++    colCache.set(table, new Set(rows.map((r) => String(r.column_name).toUpperCase())));
++  }
++  return colCache.get(table)!;
++}
++
++export async function bidsLoaded() {
++  return { dayoffer: await has('biddayoffer'), peroffer: await has('bidperoffer_d'), units: await has('dudetailsummary') };
++}
++
++/** Latest registration per DUID with region, participant, station name and fuel group where loaded. */
++async function unitsCte() {
++  const station = await has('station');
++  const fuel = await has('unit_fuel');
++  return `
++    u0 AS (
++      SELECT DISTINCT ON (DUID) DUID, REGIONID, DISPATCHTYPE, PARTICIPANTID, STATIONID
++      FROM ${pq('dudetailsummary')}
++      ORDER BY DUID, START_DATE DESC, LASTCHANGED DESC
++    )${station ? `,
++    st AS (SELECT DISTINCT ON (STATIONID) STATIONID, STATIONNAME FROM ${pq('station')} ORDER BY STATIONID, LASTCHANGED DESC)` : ''}${fuel ? `,
++    fu AS (SELECT DUID, any_value(FUEL_GROUP) AS fuel_group, any_value(STATION_NAME) AS station_name FROM ${pq('unit_fuel')} GROUP BY 1)` : ''},
++    u AS (
++      SELECT u0.DUID, u0.REGIONID AS region, u0.DISPATCHTYPE AS dispatch_type, u0.PARTICIPANTID AS participant_id,
++             ${fuel ? 'fu.station_name' : station ? 'st.STATIONNAME' : 'NULL'} AS station_name,
++             ${fuel ? `coalesce(fu.fuel_group, CASE WHEN u0.DISPATCHTYPE = 'BIDIRECTIONAL' THEN 'battery' END)`
++                    : `CASE WHEN u0.DISPATCHTYPE = 'BIDIRECTIONAL' THEN 'battery' END`} AS fuel_group
++      FROM u0
++      ${station ? 'LEFT JOIN st USING (STATIONID)' : ''}
++      ${fuel ? 'LEFT JOIN fu USING (DUID)' : ''}
++    )`;
++}
++
++// ---------- Bid stack at one or two intervals ----------
++
++export interface BandsFilter { region?: string; duid?: string }
++
++/**
++ * One row per unit × side × band × interval, with the band's price and its *effective* MW:
++ * bands fill from cheapest up and are capped by MAXAVAIL, so effective MW = min(BANDAVAILk, MAXAVAIL − lower bands).
++ */
++export async function bandsSql(f: BandsFilter) {
++  const dayCols = await columnsOf('biddayoffer');
++  const perCols = await columnsOf('bidperoffer_d');
++  const dirDay = dayCols.has('DIRECTION') ? 'DIRECTION' : `'GEN'`;
++  const dirPer = perCols.has('DIRECTION') ? 'DIRECTION' : `'GEN'`;
++  // Without DIRECTION (pre-2024 data), separate LOAD DUIDs are the demand side.
++  const side = perCols.has('DIRECTION')
++    ? 'pe.dir'
++    : `CASE WHEN u.dispatch_type = 'LOAD' THEN 'LOAD' ELSE 'GEN' END`;
++  const offerDay = dayCols.has('OFFERDATE') ? 'OFFERDATE' : 'OFFERDATETIME';
++  const offerPer = perCols.has('OFFERDATE') ? 'OFFERDATE' : perCols.has('OFFERDATETIME') ? 'OFFERDATETIME' : null;
++  const bands = Array.from({ length: 10 }, (_, i) => i + 1);
++  const where = [f.region ? 'u.region = $region' : '', f.duid ? 'pe.DUID = $duid' : ''].filter(Boolean).join(' AND ') || 'TRUE';
++
++  return `
++    WITH ${await unitsCte()},
++    bd AS (
++      SELECT DISTINCT ON (SETTLEMENTDATE, DUID, ${dirDay})
++             SETTLEMENTDATE, DUID, ${dirDay} AS dir,
++             list_value(${bands.map((b) => `TRY_CAST(PRICEBAND${b} AS DOUBLE)`).join(', ')}) AS prices,
++             ${offerDay} AS day_offer
++      FROM ${pq('biddayoffer')}
++      WHERE BIDTYPE = 'ENERGY' AND SETTLEMENTDATE IN ($tday_a, $tday_b)
++      ORDER BY SETTLEMENTDATE, DUID, ${dirDay}, ${OFFER_TS(offerDay)} DESC, TRY_CAST(VERSIONNO AS INTEGER) DESC
++    ),
++    pe AS (
++      SELECT DISTINCT ON (INTERVAL_DATETIME, DUID, ${dirPer})
++             INTERVAL_DATETIME, SETTLEMENTDATE, DUID, ${dirPer} AS dir,
++             TRY_CAST(MAXAVAIL AS DOUBLE) AS maxavail,
++             list_value(${bands.map((b) => `TRY_CAST(BANDAVAIL${b} AS DOUBLE)`).join(', ')}) AS avails,
++             ${offerPer ?? 'NULL'} AS offer_in_effect,
++             SOURCE_URL
++      FROM ${pq('bidperoffer_d')}
++      WHERE BIDTYPE = 'ENERGY' AND INTERVAL_DATETIME IN ($at_s, $prev_s)
++      ORDER BY INTERVAL_DATETIME, DUID, ${dirPer}, LASTCHANGED DESC
++    ),
++    j AS (
++      SELECT pe.INTERVAL_DATETIME AS interval_nem, pe.DUID AS duid, ${side} AS side,
++             u.region, u.station_name, u.fuel_group, u.participant_id, u.dispatch_type,
++             pe.maxavail, pe.offer_in_effect, replace(pe.SOURCE_URL, '#', '%23') AS source_url,
++             b.band::INTEGER AS band, bd.prices[b.band] AS price, coalesce(pe.avails[b.band], 0) AS band_mw
++      FROM pe
++      JOIN bd ON bd.SETTLEMENTDATE = pe.SETTLEMENTDATE AND bd.DUID = pe.DUID AND bd.dir = pe.dir
++      LEFT JOIN u ON u.DUID = pe.DUID
++      CROSS JOIN range(1, 11) b(band)
++      WHERE ${where}
++    )
++    SELECT * EXCLUDE (band_mw),
++           band_mw,
++           greatest(0, least(band_mw, coalesce(maxavail, 1e9) - coalesce(sum(band_mw) OVER (
++             PARTITION BY interval_nem, duid, side ORDER BY band ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0))) AS mw
++    FROM j
++    ORDER BY interval_nem, duid, side, band`;
++}
++
++export interface UnitOffer {
++  duid: string; side: string; station_name: string | null; fuel_group: string | null; participant_id: string | null;
++  maxavail_mw: number; offer_in_effect: string | null;
++  bands: { band: number; price: number; mw: number }[];
++  cheap_mw: number; high_mw: number; below_price_mw: number | null; source_url: string;
++}
++
++const r1 = (v: number) => Math.round(v * 10) / 10;
++
++/** Group band rows into per-unit offers for one interval. */
++function toUnits(rows: Row[], intervalNem: string, rrp: number | null): UnitOffer[] {
++  const by = new Map<string, UnitOffer>();
++  for (const r of rows) {
++    if (r.interval_nem !== intervalNem) continue;
++    const k = `${r.duid}|${r.side}`;
++    let o = by.get(k);
++    if (!o) {
++      o = {
++        duid: String(r.duid), side: String(r.side),
++        station_name: (r.station_name as string) ?? null, fuel_group: (r.fuel_group as string) ?? null,
++        participant_id: (r.participant_id as string) ?? null,
++        maxavail_mw: r1(Number(r.maxavail ?? 0)), offer_in_effect: (r.offer_in_effect as string) ?? null,
++        bands: [], cheap_mw: 0, high_mw: 0, below_price_mw: rrp === null ? null : 0, source_url: String(r.source_url),
++      };
++      by.set(k, o);
++    }
++    const price = Number(r.price), mw = Number(r.mw);
++    if (mw > 0) o.bands.push({ band: Number(r.band), price, mw: r1(mw) });
++    if (price <= CHEAP) o.cheap_mw += mw;
++    if (price >= HIGH) o.high_mw += mw;
++    if (rrp !== null && price < rrp) o.below_price_mw! += mw;
++  }
++  for (const o of by.values()) {
++    o.cheap_mw = r1(o.cheap_mw); o.high_mw = r1(o.high_mw);
++    if (o.below_price_mw !== null) o.below_price_mw = r1(o.below_price_mw);
++  }
++  return [...by.values()].sort((a, b) => b.maxavail_mw - a.maxavail_mw);
++}
++
++export const PRICE_BUCKETS = [
++  { label: 'below $0', lo: -Infinity, hi: 0 },
++  { label: '$0–$100', lo: 0, hi: 100 },
++  { label: '$100–$300', lo: 100, hi: 300 },
++  { label: '$300–$1,000', lo: 300, hi: 1_000 },
++  { label: '$1,000–$5,000', lo: 1_000, hi: 5_000 },
++  { label: '$5,000–$15,000', lo: 5_000, hi: 15_000 },
++  { label: '$15,000 and above', lo: 15_000, hi: Infinity },
++];
++
++/** Supply curve: MW offered per price bucket, with cumulative MW. GEN side only. */
++function toStack(units: UnitOffer[]) {
++  const gen = units.filter((u) => u.side === 'GEN');
++  let cum = 0;
++  const curve = PRICE_BUCKETS.map((b) => {
++    const mw = gen.reduce((s, u) => s + u.bands.filter((x) => x.price >= b.lo && x.price < b.hi).reduce((t, x) => t + x.mw, 0), 0);
++    cum += mw;
++    return { price_range: b.label, mw: r1(mw), cumulative_mw: r1(cum) };
++  });
++  return {
++    units: gen.length,
++    available_mw: r1(gen.reduce((s, u) => s + u.maxavail_mw, 0)),
++    cheap_mw: r1(gen.reduce((s, u) => s + u.cheap_mw, 0)),
++    high_mw: r1(gen.reduce((s, u) => s + u.high_mw, 0)),
++    below_price_mw: gen.some((u) => u.below_price_mw !== null) ? r1(gen.reduce((s, u) => s + (u.below_price_mw ?? 0), 0)) : null,
++    curve,
++  };
++}
++
++/** Units with capacity in a band priced within NEAR_PRICE of the regional price (approximate: loss factors). */
++function nearPrice(units: UnitOffer[], rrp: number) {
++  const tol = Math.max(Math.abs(rrp) * NEAR_PRICE, 5);
++  return units
++    .filter((u) => u.side === 'GEN')
++    .flatMap((u) => u.bands
++      .filter((b) => Math.abs(b.price - rrp) <= tol)
++      .map((b) => ({ duid: u.duid, station_name: u.station_name, fuel_group: u.fuel_group, band: b.band, band_price: b.price, mw: b.mw })))
++    .sort((a, b) => Math.abs(a.band_price - rrp) - Math.abs(b.band_price - rrp));
++}
++
++/** Offers at one interval (and optionally an hour earlier) for a region or one unit. */
++export async function loadOffers(f: BandsFilter, endMs: number, opts: { rrp?: number | null; compareMs?: number } = {}) {
++  const prevMs = opts.compareMs ?? endMs;
++  const params: Record<string, string> = {
++    at_s: nemStr(endMs), prev_s: nemStr(prevMs),
++    tday_a: tradingDay(endMs), tday_b: tradingDay(prevMs),
++  };
++  if (f.region) params.region = f.region;
++  if (f.duid) params.duid = f.duid;
++  const rows = await query(await bandsSql(f), params);
++  const rrp = opts.rrp ?? null;
++  const now = toUnits(rows, params.at_s, rrp);
++  const then = opts.compareMs !== undefined ? toUnits(rows, params.prev_s, null) : null;
++  return { interval_nem: params.at_s, trading_day: params.tday_a.slice(0, 10), now, then };
++}
++
++/** Per-unit change between two snapshots (GEN side). */
++export function offerChanges(now: UnitOffer[], then: UnitOffer[], minMw = 20) {
++  const prev = new Map(then.filter((u) => u.side === 'GEN').map((u) => [u.duid, u]));
++  const cur = new Map(now.filter((u) => u.side === 'GEN').map((u) => [u.duid, u]));
++  return [...new Set([...prev.keys(), ...cur.keys()])]
++    .map((duid) => {
++      const a = prev.get(duid), b = cur.get(duid);
++      const u = (b ?? a)!;
++      return {
++        duid, station_name: u.station_name, fuel_group: u.fuel_group, participant_id: u.participant_id,
++        maxavail_change_mw: r1((b?.maxavail_mw ?? 0) - (a?.maxavail_mw ?? 0)),
++        cheap_change_mw: r1((b?.cheap_mw ?? 0) - (a?.cheap_mw ?? 0)),
++        high_change_mw: r1((b?.high_mw ?? 0) - (a?.high_mw ?? 0)),
++        offer_in_effect: b?.offer_in_effect ?? null,
++        offer_in_effect_hour_earlier: a?.offer_in_effect ?? null,
++      };
++    })
++    .filter((c) => Math.max(Math.abs(c.maxavail_change_mw), Math.abs(c.cheap_change_mw), Math.abs(c.high_change_mw)) >= minMw)
++    .sort((x, y) => x.cheap_change_mw - y.cheap_change_mw); // biggest withdrawals of cheap MW first
++}
++
++export { toStack, nearPrice };
++
++// ---------- Rebids ----------
++
++export interface RebidFilter { region?: string; duid?: string; includeDaily?: boolean; n: number }
++
++/** Bid versions submitted in (from, to] NEM time, newest last. Rebids only unless includeDaily. */
++export async function rebidsSql(f: RebidFilter) {
++  const cols = await columnsOf('biddayoffer');
++  const opt = (c: string, alias = c.toLowerCase()) => `${cols.has(c) ? `r.${c}` : 'NULL'} AS ${alias}`;
++  const offer = cols.has('OFFERDATE') ? 'OFFERDATE' : 'OFFERDATETIME';
++  const dir = cols.has('DIRECTION') ? 'DIRECTION' : `'GEN'`;
++  const where = [
++    'r.offer_ts > $from::TIMESTAMP', 'r.offer_ts <= $to::TIMESTAMP',
++    f.region ? 'u.region = $region' : '', f.duid ? 'r.DUID = $duid' : '',
++    !f.includeDaily && cols.has('ENTRYTYPE') ? `upper(r.ENTRYTYPE) = 'REBID'` : '',
++  ].filter(Boolean).join(' AND ');
++  return `
++    WITH ${await unitsCte()},
++    r AS (
++      SELECT DISTINCT ON (SETTLEMENTDATE, DUID, ${dir}, ${offer}, VERSIONNO)
++             *, ${dir} AS dir, ${OFFER_TS(offer)} AS offer_ts
++      FROM ${pq('biddayoffer')}
++      WHERE BIDTYPE = 'ENERGY' AND SETTLEMENTDATE BETWEEN $tday_from AND $tday_to
++      ORDER BY SETTLEMENTDATE, DUID, ${dir}, ${offer}, VERSIONNO, LASTCHANGED DESC
++    )
++    SELECT strftime(r.offer_ts, '%Y-%m-%d %H:%M:%S') AS offered_nem,
++           r.DUID AS duid, r.dir AS direction, u.region, u.station_name, u.fuel_group,
++           coalesce(r.PARTICIPANTID, u.participant_id) AS participant_id,
++           strftime(try_strptime(r.SETTLEMENTDATE, '%Y/%m/%d %H:%M:%S'), '%Y-%m-%d') AS trading_day,
++           TRY_CAST(r.VERSIONNO AS INTEGER) AS version,
++           ${opt('ENTRYTYPE', 'entry_type')},
++           ${opt('REBID_CATEGORY', 'rebid_category')},
++           ${opt('REBIDEXPLANATION', 'explanation')},
++           ${opt('REBID_EVENT_TIME', 'event_time')},
++           ${opt('REBID_AWARE_TIME', 'aware_time')},
++           ${opt('REBID_DECISION_TIME', 'decision_time')},
++           replace(r.SOURCE_URL, '#', '%23') AS source_url
++    FROM r LEFT JOIN u ON u.DUID = r.DUID
++    WHERE ${where}
++    ORDER BY r.offer_ts, r.DUID
++    LIMIT ${Math.trunc(f.n)}`;
++}
++
++export async function loadRebids(f: RebidFilter, fromMs: number, toMs: number) {
++  const day = (ms: number) => `${new Date(ms + 10 * HOUR).toISOString().slice(0, 10).replace(/-/g, '/')} 00:00:00`;
++  const params: Record<string, string> = {
++    from: nemSql(fromMs), to: nemSql(toMs),
++    // A bid submitted on day D can be for trading day D-1 (before 04:00) through D+1 (next day's bid).
++    tday_from: day(fromMs - 24 * HOUR), tday_to: day(toMs + 24 * HOUR),
++  };
++  if (f.region) params.region = f.region;
++  if (f.duid) params.duid = f.duid;
++  return query(await rebidsSql(f), params);
++}
++
++/** Whether any energy bid for this trading day is loaded (so "no rebids" means none, not "not loaded"). */
++export async function bidDayLoaded(endMs: number) {
++  const [r] = await query(
++    `SELECT count(*)::INTEGER AS n FROM ${pq('biddayoffer')} WHERE BIDTYPE = 'ENERGY' AND SETTLEMENTDATE = $tday`,
++    { tday: tradingDay(endMs) },
++  );
++  return Number(r?.n ?? 0) > 0;
++}
++
++export const hasEntryType = async () => (await columnsOf('biddayoffer')).has('ENTRYTYPE');
++
+diff --git a/src/core/explain.ts b/src/core/explain.ts
+index 25804d9..a37eaba 100644
+--- a/src/core/explain.ts
++++ b/src/core/explain.ts
+@@ -6,6 +6,7 @@ import { toUtcSql } from './time.js';
+ import { join } from 'node:path';
+ import { exists } from '../ingest/write.js';
+ import { DATA, genByFuelSql } from './queries.js';
++import { bidDayLoaded, bidsLoaded, CHEAP, HIGH, loadOffers, loadRebids, NEAR_PRICE, nearPrice, offerChanges, toStack } from './bids.js';
+ 
+ type Row = Record<string, unknown>;
+ const num = (v: unknown) => (v === null || v === undefined ? null : Number(v));
+@@ -194,18 +195,126 @@ export async function explainInterval(region: string, interval: string) {
+     }
+   }
+ 
++  // 8. Offers and rebids (needs BIDDAYOFFER / BIDPEROFFER_D)
++  const bids = await bidEvidence(region, end, rrp);
++  findings.push(...bids.findings);
++
+   return {
+     found: true as const,
+     region,
+-    interval_end_nem: `${regions[0] ? '' : ''}${new Date(end + 10 * 3_600_000).toISOString().slice(0, 16).replace('T', ' ')} NEM`,
++    interval_end_nem: `${new Date(end + 10 * 3_600_000).toISOString().slice(0, 16).replace('T', ' ')} NEM`,
+     findings,
+     regions,
+     trajectory,
+     links,
+     binding_constraints: cons.rows,
++    generation_mix,
++    offers: bids.offers,
++    offer_changes: bids.offer_changes,
++    offers_near_price: bids.offers_near_price,
++    rebids: bids.rebids,
+     not_yet_available: [
+       ...(generation_mix ? [] : ['Unit output: backfill DISPATCH_UNIT_SCADA (and run `pnpm fuel` for fuel types).']),
+-      'Price setter and rebids (whose offer set the price, and why it changed): M5 bids.',
++      ...bids.missing,
++      'Price setter (whose offer set the price): needs the NEMDE NemPriceSetter files, not loaded yet.',
+     ],
+   };
+ }
++
++const VARIABLE = new Set(['solar', 'wind']);
++const fmtMw = (v: number) => `${Math.round(Math.abs(v)).toLocaleString('en-AU')} MW`;
++const clip = (s: unknown, n = 120) => {
++  const t = String(s ?? '').trim();
++  return t.length > n ? `${t.slice(0, n - 1)}…` : t;
++};
++
++/** Offer stack now vs an hour earlier, the biggest offer changes, rebids in the 2 h before, and units offered near the price. */
++export async function bidEvidence(region: string, end: number, rrp: number) {
++  const empty = { findings: [] as Finding[], offers: null, offer_changes: null, offers_near_price: null, rebids: null };
++  const loaded = await bidsLoaded();
++  if (!loaded.units || !loaded.dayoffer) {
++    return { ...empty, missing: ['Offers and rebids: backfill BIDDAYOFFER and BIDPEROFFER_D (and DUDETAILSUMMARY).'] };
++  }
++  const findings: Finding[] = [];
++  const missing: string[] = [];
++
++  // Rebids submitted in the 2 hours up to the interval end (a rebid can only affect intervals after it).
++  const rebids = await loadRebids({ region, n: 200 }, end - 2 * 3_600_000, end);
++  const rebidBy = new Map<string, Row[]>();
++  for (const r of rebids) {
++    const k = String(r.duid);
++    if (!rebidBy.has(k)) rebidBy.set(k, []);
++    rebidBy.get(k)!.push(r);
++  }
++
++  let offers = null, offer_changes = null, offers_near_price = null;
++  if (!loaded.peroffer) {
++    missing.push('Offered MW per band: backfill BIDPEROFFER_D.');
++  } else {
++    const o = await loadOffers({ region }, end, { rrp, compareMs: end - 3_600_000 });
++    if (!o.now.length) {
++      missing.push(`Offers for trading day ${o.trading_day} are not loaded (AEMO publishes bids the next day; backfill BIDDAYOFFER and BIDPEROFFER_D for that month).`);
++    } else {
++      const now = toStack(o.now);
++      const then = o.then?.length ? toStack(o.then) : null;
++      offers = { interval_nem: o.interval_nem, now, hour_earlier: then };
++      findings.push({
++        fact: `Offers in ${region} for this interval: ${fmtMw(now.available_mw)} available from ${now.units} scheduled units; ` +
++          `${fmtMw(now.below_price_mw ?? 0)} priced below the ${fmt$(rrp)} price and ${fmtMw(now.high_mw)} at ${fmt$(HIGH)} or more.` +
++          (then ? ` An hour earlier: ${fmtMw(then.available_mw)} available, ${fmtMw(then.high_mw)} at ${fmt$(HIGH)} or more.` : ''),
++        evidence: ['offers'],
++      });
++
++      if (o.then?.length) {
++        offer_changes = offerChanges(o.now, o.then).map((c) => ({ ...c, rebids_in_window: rebidBy.get(c.duid)?.length ?? 0 }));
++        // Wind and solar availability follows the weather (and sunset), so leave them out of the narrative.
++        const moved = offer_changes.filter((c) => !VARIABLE.has(String(c.fuel_group)) && (c.cheap_change_mw <= -20 || c.high_change_mw >= 20 || c.maxavail_change_mw <= -20));
++        if (moved.length) {
++          findings.push({
++            fact: `Largest offer changes since an hour earlier (excluding wind and solar): ` +
++              moved.slice(0, 5).map((c) => {
++                const parts = [
++                  c.cheap_change_mw <= -20 ? `${fmtMw(c.cheap_change_mw)} fewer at ≤${fmt$(CHEAP)}` : '',
++                  c.high_change_mw >= 20 ? `${fmtMw(c.high_change_mw)} more at ≥${fmt$(HIGH)}` : '',
++                  c.maxavail_change_mw <= -20 ? `availability down ${fmtMw(c.maxavail_change_mw)}` : '',
++                ].filter(Boolean).join(', ');
++                const rb = rebidBy.get(c.duid)?.at(-1);
++                return `${c.duid}${c.station_name ? ` (${c.station_name})` : ''}: ${parts}` +
++                  (rb ? `; rebid ${String(rb.offered_nem).slice(11, 16)}${rb.explanation ? ` "${clip(rb.explanation)}"` : ''}` : '');
++              }).join('; ') +
++              '. This compares the offers applied to the two intervals; it shows what changed, not why.',
++            evidence: ['offer_changes', 'rebids'],
++          });
++        }
++      }
++
++      offers_near_price = nearPrice(o.now, rrp).slice(0, 10);
++      if (offers_near_price.length) {
++        const names = [...new Set(offers_near_price.map((x) => x.duid))].slice(0, 5);
++        findings.push({
++          fact: `Units with capacity offered within ${Math.round(NEAR_PRICE * 100)}% of the price: ${names.join(', ')}. ` +
++            'These are candidates only: loss factors shift offer prices before dispatch compares them, and the price setter is not identified here.',
++          evidence: ['offers_near_price'],
++        });
++      }
++    }
++  }
++
++  if (rebids.length) {
++    const units = [...rebidBy.keys()];
++    const latest = [...rebids].reverse().filter((r, i, a) => a.findIndex((x) => x.duid === r.duid) === i).slice(0, 5);
++    findings.push({
++      fact: `${units.length} unit(s) in ${region} rebid energy offers in the 2 hours before this interval (${rebids.length} rebid(s)). Latest: ` +
++        latest.map((r) => `${r.duid} at ${String(r.offered_nem).slice(11, 16)}` +
++          (r.rebid_category ? ` [${r.rebid_category}]` : '') + (r.explanation ? ` "${clip(r.explanation, 80)}"` : '')).join('; ') +
++        '. Rebid explanations are written by participants and not validated by AEMO.',
++      evidence: ['rebids'],
++    });
++  } else if (await bidDayLoaded(end)) {
++    findings.push({ fact: `No energy rebids by ${region} units in the 2 hours before this interval.`, evidence: ['rebids'] });
++  } else {
++    missing.push('Rebids: BIDDAYOFFER is not loaded for this trading day.');
++  }
++
++  return { findings, offers, offer_changes, offers_near_price, rebids, missing };
++}
+diff --git a/src/ingest/mmsdm.ts b/src/ingest/mmsdm.ts
+index a8f7ec1..6409767 100644
+--- a/src/ingest/mmsdm.ts
++++ b/src/ingest/mmsdm.ts
+@@ -27,6 +27,23 @@ export const TABLE_DIRS: Record<string, string> = {
+   SPDCONNECTIONPOINTCONSTRAINT: 'spdconnectionpointconstraint',
+   SPDINTERCONNECTORCONSTRAINT: 'spdinterconnectorconstraint',
+   SPDREGIONCONSTRAINT: 'spdregionconstraint',
++  BIDDAYOFFER: 'biddayoffer',
++  BIDPEROFFER_D: 'bidperoffer_d',
++};
++
++/** Row filters applied while loading (bid tables are mostly FCAS rows we don't use yet). */
++const LOAD_WHERE: Record<string, string> = {
++  BIDDAYOFFER: `BIDTYPE = 'ENERGY'`,
++  BIDPEROFFER_D: `BIDTYPE = 'ENERGY'`,
++};
++
++/**
++ * Column that INTERVAL_END_UTC is derived from (period-ending NEM time). Default SETTLEMENTDATE.
++ * In bid tables SETTLEMENTDATE is the trading day, not an interval: use INTERVAL_DATETIME, or nothing.
++ */
++const TIME_COL: Record<string, string | null> = {
++  BIDDAYOFFER: null,
++  BIDPEROFFER_D: 'INTERVAL_DATETIME',
+ };
+ 
+ export function mmsdmDataDir(year: number, month: number) {
+@@ -108,9 +125,11 @@ export async function backfillMonth(conn: DuckDBConnection, dataDir: string, tab
+     try {
+       const { columns, rows } = await cleanAemoCsv(csvPath, cleanPath);
+ 
+-      const derived = columns.includes('SETTLEMENTDATE')
+-        ? `, try_strptime(SETTLEMENTDATE, '%Y/%m/%d %H:%M:%S') - INTERVAL 10 HOUR AS INTERVAL_END_UTC`
++      const timeCol = table in TIME_COL ? TIME_COL[table] : 'SETTLEMENTDATE';
++      const derived = timeCol && columns.includes(timeCol)
++        ? `, try_strptime(${timeCol}, '%Y/%m/%d %H:%M:%S') - INTERVAL 10 HOUR AS INTERVAL_END_UTC`
+         : '';
++      const where = LOAD_WHERE[table] ? `WHERE ${LOAD_WHERE[table]}` : '';
+       const tmpOut = `${out}.tmp`;
+       await conn.run(`
+         COPY (
+@@ -121,6 +140,7 @@ export async function backfillMonth(conn: DuckDBConnection, dataDir: string, tab
+           FROM read_csv(${sqlLit(cleanPath)},
+                         header = true, all_varchar = true,
+                         delim = ',', quote = '"', escape = '"')
++          ${where}
+         ) TO ${sqlLit(tmpOut)} (FORMAT parquet, COMPRESSION zstd)
+       `);
+       await rename(tmpOut, out);
+diff --git a/src/server/index.ts b/src/server/index.ts
+index 7cb916a..355fd97 100644
+--- a/src/server/index.ts
++++ b/src/server/index.ts
+@@ -14,7 +14,8 @@ import { describeInterconnector } from '../core/interconnectors.js';
+ import {interconnectorsSql} from '../core/queries.js';
+ import { loadConstraints } from '../core/constraints.js';
+ import { explainInterval } from '../core/explain.js';
+-import { priceRunsSql, violationsSql } from '../core/queries.js';
++import { pq, priceRunsSql, regionsAtSql, violationsSql } from '../core/queries.js';
++import { bidsLoaded, hasEntryType, loadOffers, loadRebids, nearPrice, offerChanges, toStack } from '../core/bids.js';
+ 
+ const REGIONS = ['NSW1', 'QLD1', 'SA1', 'TAS1', 'VIC1'] as const;
+ const MAX_ROWS = 2000;
+@@ -329,7 +330,8 @@ server.registerTool(
+     title: 'Explain a NEM interval',
+     description:
+       'Evidence pack for one region at one 5-minute interval: every region\'s price and demand, the price over the ' +
+-      'previous hour, links into the region (flow vs limits, limiting constraint), binding network constraints, and ' +
++      'previous hour, links into the region (flow vs limits, limiting constraint), binding network constraints, ' +
++      'generation mix, the offer stack now vs an hour earlier, rebids in the 2 hours before, and ' +
+       'deterministic findings computed from that evidence. Narrate the findings; do not add causes they do not support.',
+     inputSchema: {
+       region: z.enum(REGIONS),
+@@ -347,6 +349,7 @@ server.registerTool(
+         'findings are computed by the server from the evidence fields named in each finding; treat them as the factual basis.',
+         'Constraint descriptions use the latest GENCONDATA version.',
+         'Unit-level and FCAS constraints are excluded here; use get_constraints with include_unit_limits for those.',
++        'Offer findings describe what was offered and what changed, not why; rebid explanations are participant-written.',
+       ],
+     }, interval);
+   },
+@@ -397,6 +400,120 @@ server.registerTool(
+   },
+ );
+ 
++const BID_CAVEATS = [
++  'Bids are public the day after (from about 4am NEM), so today\'s offers are never available.',
++  'Price bands are fixed for each trading day once bids close the day before; rebids only move MW between bands.',
++  'mw per band is effective: bands fill from the cheapest and are capped by MAXAVAIL. Ramp rates, constraints and ' +
++    'semi-scheduled forecasts (UIGF) can limit dispatch further, so offered MW is not dispatchable MW.',
++  'Offer prices are as submitted; dispatch adjusts them by loss factors, so compare with the regional price approximately.',
++];
++
++server.registerTool(
++  'get_bids',
++  {
++    title: 'NEM energy offers (bid stack)',
++    description:
++      'Energy offers applied at one 5-minute interval: for a region, the supply curve (MW offered per price range, ' +
++      'cumulative) plus the largest units; for a unit, its 10 price bands and the MW in each. Optionally compares ' +
++      'with the offers an hour earlier. Use to see how much capacity was offered cheaply versus at high prices.',
++    inputSchema: {
++      interval: z.string().describe('Interval END time (period-ending), ISO 8601 with offset, e.g. 2026-01-26T19:30:00+10:00'),
++      region: z.enum(REGIONS).optional().describe('Region bid stack (one of region or duid)'),
++      duid: z.string().optional().describe('One unit, e.g. "TORRB2" (find DUIDs with lookup_unit)'),
++      compare_hour_earlier: z.boolean().default(false),
++      include_loads: z.boolean().default(false).describe('Include demand-side (LOAD direction) bids, e.g. battery charging'),
++      n: z.number().int().min(1).max(200).default(20).describe('Units to list for a region'),
++    },
++  },
++  async ({ interval, region, duid, compare_hour_earlier, include_loads, n }) => {
++    if (!region === !duid) throw new Error('Provide exactly one of `region` or `duid`.');
++    const end = Date.parse(interval);
++    if (Number.isNaN(end)) throw new Error(`Invalid interval: ${interval}`);
++    const loaded = await bidsLoaded();
++    if (!loaded.dayoffer || !loaded.peroffer || (region && !loaded.units)) {
++      return respond({
++        rows: [],
++        caveats: ['Bid data not loaded. Run: pnpm backfill --tables=BIDDAYOFFER,BIDPEROFFER_D --from=YYYY-MM --to=YYYY-MM' +
++          (loaded.units ? '' : ' (and DUDETAILSUMMARY for regions)')],
++      });
++    }
++    const unitRegion = duid
++      ? (await query(`SELECT any_value(REGIONID) AS r FROM ${pq('dudetailsummary')} WHERE DUID = $duid`, { duid }).catch(() => []))[0]?.r
++      : region;
++    const [px] = unitRegion ? await query(regionsAtSql, { at: toUtcSql(interval) }).then((rs) => rs.filter((r) => r.region === unitRegion)) : [];
++    const rrp = px ? Number(px.rrp) : null;
++
++    const o = await loadOffers({ region, duid }, end, { rrp, compareMs: compare_hour_earlier ? end - 3_600_000 : undefined });
++    const keep = (u: { side: string }) => include_loads || u.side === 'GEN';
++    const caveats = [...BID_CAVEATS];
++    if (!o.now.length) {
++      caveats.unshift(`No offers found for trading day ${o.trading_day}. Bids for that month may not be backfilled yet, ` +
++        'or the unit/region had no energy offers. Call get_coverage for dispatch data; bid data has no coverage tool yet.');
++    }
++    caveats.push('cheap_mw: bands ≤ $300/MWh; high_mw: bands ≥ $5,000/MWh; below_price_mw: bands below the regional price.');
++
++    const body: Record<string, unknown> = {
++      units: { '*_mw': 'MW', price: '$/MWh' },
++      interval_nem: o.interval_nem, trading_day: o.trading_day,
++      region: unitRegion ?? null, regional_price: rrp,
++    };
++    if (region) {
++      body.stack = toStack(o.now);
++      if (o.then) body.stack_hour_earlier = toStack(o.then);
++      body.top_units = o.now.filter(keep).slice(0, n);
++      body.units_total = o.now.filter(keep).length;
++      if (o.then) body.offer_changes = offerChanges(o.now, o.then).slice(0, n);
++      if (rrp !== null) body.offers_near_price = nearPrice(o.now, rrp).slice(0, n);
++    } else {
++      body.offers = o.now.filter(keep);
++      if (o.then) body.offers_hour_earlier = o.then.filter(keep);
++    }
++    return respond({ ...body, caveats }, interval);
++  },
++);
++
++server.registerTool(
++  'get_rebids',
++  {
++    title: 'NEM energy rebids',
++    description:
++      'Energy rebids submitted in a time window, for a region or a unit: when each was submitted, the trading day it ' +
++      'applies to, the rebid category and the participant\'s explanation. Use with explain_interval or get_bids to ' +
++      'line up rebids with price events.',
++    inputSchema: {
++      ...range,
++      region: z.enum(REGIONS).optional(),
++      duid: z.string().optional(),
++      include_daily: z.boolean().default(false).describe('Also list daily bids (submitted before bids close), not only rebids'),
++      n: z.number().int().min(1).max(500).default(100),
++    },
++  },
++  async ({ from, to, region, duid, include_daily, n }) => {
++    const loaded = await bidsLoaded();
++    if (!loaded.dayoffer || (region && !loaded.units)) {
++      return respond({ rows: [], caveats: ['Bid data not loaded. Run: pnpm backfill --tables=BIDDAYOFFER --from=YYYY-MM --to=YYYY-MM'] });
++    }
++    const fromMs = Date.parse(from), toMs = Date.parse(to);
++    if (Number.isNaN(fromMs) || Number.isNaN(toMs)) throw new Error('Invalid from/to');
++    if (toMs - fromMs > 31 * 24 * 3_600_000) throw new Error('Window too long: use 31 days or less.');
++    const rows = await loadRebids({ region, duid, includeDaily: include_daily, n: n + 1 }, fromMs, toMs);
++    const truncated = rows.length > n;
++    const shown = rows.slice(0, n);
++    const perUnit = Object.entries(shown.reduce<Record<string, number>>((m, r) => ((m[String(r.duid)] = (m[String(r.duid)] ?? 0) + 1), m), {}))
++      .sort((a, b) => b[1] - a[1]).slice(0, 15).map(([d, c]) => ({ duid: d, rebids: c }));
++    const caveats = [
++      'offered_nem is when the bid was submitted (NEM time); a rebid only affects intervals after it.',
++      'explanation, rebid_category and the event/aware/decision times are provided by the participant and not validated by AEMO.',
++      'Rebids move MW between a trading day\'s fixed price bands; use get_bids to see the effect on the offer stack.',
++      'Bids are published the day after, so the most recent day is not available.',
++    ];
++    if (!(await hasEntryType()) && !include_daily) caveats.push('ENTRYTYPE not in the loaded data, so daily bids could not be filtered out.');
++    if (truncated) caveats.push(`Showing the first ${n} in time order; narrow the window or filter by region or duid.`);
++    if (!rows.length) caveats.unshift('No rebids in this window (or bids are not loaded for these days).');
++    return respond({ from, to, region: region ?? null, duid: duid ?? null, rebids_by_unit: perUnit, rows: shown, truncated, caveats }, to);
++  },
++);
++
+ await server.connect(new StdioServerTransport());
+ console.error('nem-mcp running on stdio');
+ 
+diff --git a/test/bids.test.ts b/test/bids.test.ts
+new file mode 100644
+index 0000000..b5a4317
+--- /dev/null
++++ b/test/bids.test.ts
+@@ -0,0 +1,149 @@
++import { mkdirSync, rmSync } from 'node:fs';
++import { afterAll, beforeAll, describe, expect, it } from 'vitest';
++
++const DIR = 'test/.data-bids';
++process.env.NEM_DATA_DIR = DIR;
++
++const { db } = await import('../src/core/db.js');
++const { loadOffers, loadRebids, offerChanges, toStack, nearPrice, tradingDay, nemStr, bidDayLoaded } = await import('../src/core/bids.js');
++
++// Interval 2026-01-26 19:30 NEM = 09:30 UTC. Trading day 2026/01/26.
++const END = Date.parse('2026-01-26T19:30:00+10:00');
++const bands = (prices: number[]) => prices.map((p, i) => `'${p}' AS PRICEBAND${i + 1}`).join(', ');
++const avail = (mw: number[]) => mw.map((m, i) => `'${m}' AS BANDAVAIL${i + 1}`).join(', ');
++const PRICES = [-1000, 0, 50, 100, 300, 1000, 5000, 10000, 15000, 20300];
++
++beforeAll(async () => {
++  rmSync(DIR, { recursive: true, force: true });
++  for (const t of ['biddayoffer', 'bidperoffer_d', 'dudetailsummary']) mkdirSync(`${DIR}/${t}/archive`, { recursive: true });
++  const c = await db();
++  await c.run(`
++    COPY (
++      SELECT * FROM (VALUES
++        ('GAS1', 'SA1', 'GENERATOR', 'P1', 'ST1', '2020/01/01 00:00:00', '2999/12/31 00:00:00', '2026/01/01 00:00:00'),
++        ('BAT1', 'SA1', 'BIDIRECTIONAL', 'P2', 'ST2', '2020/01/01 00:00:00', '2999/12/31 00:00:00', '2026/01/01 00:00:00'),
++        ('VIC1G', 'VIC1', 'GENERATOR', 'P3', 'ST3', '2020/01/01 00:00:00', '2999/12/31 00:00:00', '2026/01/01 00:00:00')
++      ) t(DUID, REGIONID, DISPATCHTYPE, PARTICIPANTID, STATIONID, START_DATE, END_DATE, LASTCHANGED)
++    ) TO '${DIR}/dudetailsummary/archive/a.parquet' (FORMAT parquet)`);
++
++  // Day offers: GAS1 daily + one rebid (same prices); BAT1 GEN + LOAD; VIC1G; a FCAS row that must be ignored.
++  const day = (duid: string, dir: string, offer: string, ver: number, entry: string, expl: string, cat: string) => `
++    SELECT 'ENERGY' AS BIDTYPE, '2026/01/26 00:00:00' AS SETTLEMENTDATE, '${duid}' AS DUID, '${dir}' AS DIRECTION,
++           '${offer}' AS OFFERDATE, '${ver}' AS VERSIONNO, 'P' AS PARTICIPANTID, ${bands(PRICES)},
++           '${entry}' AS ENTRYTYPE, '${expl}' AS REBIDEXPLANATION, '${cat}' AS REBID_CATEGORY,
++           '${offer}' AS LASTCHANGED, 'test://day' AS SOURCE_URL`;
++  await c.run(`
++    COPY (
++      ${day('GAS1', 'GEN', '2026/01/25 12:00:00', 1, 'DAILY', '', '')}
++      UNION ALL ${day('GAS1', 'GEN', '2026/01/26 18:42:13', 2, 'REBID', '1842A PLANT LIMIT - HIGH AMBIENT TEMP', 'P')}
++      UNION ALL ${day('BAT1', 'GEN', '2026/01/25 12:00:00', 1, 'DAILY', '', '')}
++      UNION ALL ${day('BAT1', 'LOAD', '2026/01/25 12:00:00', 1, 'DAILY', '', '')}
++      UNION ALL ${day('VIC1G', 'GEN', '2026/01/26 19:00:00', 2, 'REBID', 'vic rebid', 'E')}
++      UNION ALL SELECT 'RAISE6SEC' AS BIDTYPE, * EXCLUDE (BIDTYPE) FROM (${day('GAS1', 'GEN', '2026/01/26 19:10:00', 3, 'REBID', 'fcas', 'F')})
++    ) TO '${DIR}/biddayoffer/archive/a.parquet' (FORMAT parquet)`);
++
++  // Per-interval offers at 18:30 and 19:30. GAS1 moves 200 MW from $100 to $10,000; MAXAVAIL caps BAT1.
++  const per = (duid: string, dir: string, at: string, max: number, mw: number[]) => `
++    SELECT 'ENERGY' AS BIDTYPE, '2026/01/26 00:00:00' AS SETTLEMENTDATE, '${duid}' AS DUID, '${dir}' AS DIRECTION,
++           '${at}' AS INTERVAL_DATETIME, '2026/01/26 18:42:13' AS OFFERDATE, '${max}' AS MAXAVAIL, ${avail(mw)},
++           '${at}' AS LASTCHANGED, 'test://per#1' AS SOURCE_URL`;
++  const z = (i: number, v: number) => PRICES.map((_, j) => (j === i ? v : 0));
++  await c.run(`
++    COPY (
++      ${per('GAS1', 'GEN', '2026/01/26 18:30:00', 300, [0, 0, 0, 200, 0, 0, 0, 100, 0, 0])}
++      UNION ALL ${per('GAS1', 'GEN', '2026/01/26 19:30:00', 300, [0, 0, 0, 0, 0, 0, 0, 300, 0, 0])}
++      UNION ALL ${per('BAT1', 'GEN', '2026/01/26 19:30:00', 50, [0, 0, 0, 0, 0, 100, 0, 0, 0, 100])}
++      UNION ALL ${per('BAT1', 'LOAD', '2026/01/26 19:30:00', 50, z(0, 50))}
++      UNION ALL ${per('BAT1', 'GEN', '2026/01/26 18:30:00', 150, [0, 0, 0, 0, 0, 100, 0, 0, 0, 100])}
++      UNION ALL ${per('VIC1G', 'GEN', '2026/01/26 19:30:00', 500, z(2, 500))}
++    ) TO '${DIR}/bidperoffer_d/archive/a.parquet' (FORMAT parquet)`);
++});
++
++afterAll(() => rmSync(DIR, { recursive: true, force: true }));
++
++describe('time helpers', () => {
++  it('maps intervals to trading days (04:05 → 04:00 next day)', () => {
++    expect(tradingDay(Date.parse('2026-01-27T04:00:00+10:00'))).toBe('2026/01/26 00:00:00');
++    expect(tradingDay(Date.parse('2026-01-27T04:05:00+10:00'))).toBe('2026/01/27 00:00:00');
++    expect(nemStr(END)).toBe('2026/01/26 19:30:00');
++  });
++});
++
++describe('offers', () => {
++  it('builds per-unit offers with MAXAVAIL capping and region filter', async () => {
++    const o = await loadOffers({ region: 'SA1' }, END, { rrp: 19_441, compareMs: END - 3_600_000 });
++    const gas = o.now.find((u) => u.duid === 'GAS1')!;
++    expect(gas.bands).toEqual([{ band: 8, price: 10_000, mw: 300 }]);
++    const bat = o.now.find((u) => u.duid === 'BAT1' && u.side === 'GEN')!;
++    expect(bat.maxavail_mw).toBe(50);
++    expect(bat.bands).toEqual([{ band: 6, price: 1000, mw: 50 }]);        // capped: 100 offered, 50 available
++    expect(o.now.some((u) => u.duid === 'VIC1G')).toBe(false);            // other region
++    expect(o.now.some((u) => u.side === 'LOAD')).toBe(true);              // kept, filtered later
++
++    const s = toStack(o.now);
++    expect(s.available_mw).toBe(350);
++    expect(s.high_mw).toBe(300);
++    expect(s.below_price_mw).toBe(350);
++  });
++
++  it('reports offer changes over the hour', async () => {
++    const o = await loadOffers({ region: 'SA1' }, END, { compareMs: END - 3_600_000 });
++    const ch = offerChanges(o.now, o.then!);
++    const gas = ch.find((c) => c.duid === 'GAS1')!;
++    expect(gas.cheap_change_mw).toBe(-200);
++    expect(gas.high_change_mw).toBe(200);
++    expect(ch.find((c) => c.duid === 'BAT1')!.maxavail_change_mw).toBe(-100);
++  });
++
++  it('flags units offered near the price', async () => {
++    const o = await loadOffers({ region: 'SA1' }, END, { rrp: 10_500 });
++    expect(nearPrice(o.now, 10_500).map((x) => x.duid)).toEqual(['GAS1']);
++  });
++
++  it('loads a single unit by DUID', async () => {
++    const o = await loadOffers({ duid: 'VIC1G' }, END);
++    expect(o.now).toHaveLength(1);
++    expect(o.now[0].cheap_mw).toBe(500);
++  });
++});
++
++describe('rebids', () => {
++  it('lists energy rebids in the window, excluding daily bids and FCAS', async () => {
++    const rows = await loadRebids({ region: 'SA1', n: 50 }, END - 2 * 3_600_000, END);
++    expect(rows.map((r) => r.duid)).toEqual(['GAS1']);
++    expect(rows[0].offered_nem).toBe('2026-01-26 18:42:13');
++    expect(rows[0].explanation).toMatch(/PLANT LIMIT/);
++    expect(rows[0].rebid_category).toBe('P');
++  });
++
++  it('includes daily bids when asked', async () => {
++    const rows = await loadRebids({ duid: 'GAS1', includeDaily: true, n: 50 }, END - 48 * 3_600_000, END);
++    expect(rows.map((r) => r.entry_type)).toEqual(['DAILY', 'REBID']);
++  });
++
++  it('knows whether a trading day is loaded', async () => {
++    expect(await bidDayLoaded(END)).toBe(true);
++    expect(await bidDayLoaded(END + 30 * 86_400_000)).toBe(false);
++  });
++});
++
++describe('explain_interval bid findings', () => {
++  it('summarises offers, changes and rebids', async () => {
++    const { bidEvidence } = await import('../src/core/explain.js');
++    const ev = await bidEvidence('SA1', END, 19_441);
++    const facts = ev.findings.map((f) => f.fact);
++    for (const f of facts) console.log('  •', f);
++    expect(facts[0]).toMatch(/350 MW available from 2 scheduled units; 350 MW priced below the \$19,441\/MWh price and 300 MW at \$5,000\/MWh or more/);
++    expect(facts.join('\n')).toMatch(/GAS1: 200 MW fewer at ≤\$300\/MWh, 200 MW more at ≥\$5,000\/MWh; rebid 18:42 "1842A PLANT LIMIT/);
++    expect(facts.join('\n')).toMatch(/BAT1: availability down 100 MW/);
++    expect(facts.join('\n')).toMatch(/1 unit\(s\) in SA1 rebid energy offers in the 2 hours before/);
++    expect(ev.missing).toEqual([]);
++  });
++
++  it('says the day is not loaded instead of "no rebids"', async () => {
++    const { bidEvidence } = await import('../src/core/explain.js');
++    const ev = await bidEvidence('SA1', END + 30 * 86_400_000, 100);
++    expect(ev.findings).toEqual([]);
++    expect(ev.missing.join(' ')).toMatch(/not loaded/);
++  });
++});
+-- 
+2.43.0

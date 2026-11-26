@@ -32,6 +32,21 @@ export const TABLE_DIRS: Record<string, string> = {
   MARKETNOTICEDATA: 'marketnoticedata',
 };
 
+/** Row filters applied while loading (bid tables are mostly FCAS rows we don't use yet). */
+const LOAD_WHERE: Record<string, string> = {
+  BIDDAYOFFER: `BIDTYPE = 'ENERGY'`,
+  BIDPEROFFER_D: `BIDTYPE = 'ENERGY'`,
+};
+
+/**
+ * Column that INTERVAL_END_UTC is derived from (period-ending NEM time). Default SETTLEMENTDATE.
+ * In bid tables SETTLEMENTDATE is the trading day, not an interval: use INTERVAL_DATETIME, or nothing.
+ */
+const TIME_COL: Record<string, string | null> = {
+  BIDDAYOFFER: null,
+  BIDPEROFFER_D: 'INTERVAL_DATETIME',
+};
+
 export function mmsdmDataDir(year: number, month: number) {
   const mm = String(month).padStart(2, '0');
   return `/Data_Archive/Wholesale_Electricity/MMSDM/${year}/MMSDM_${year}_${mm}/MMSDM_Historical_Data_SQLLoader/DATA/`;
@@ -111,9 +126,11 @@ export async function backfillMonth(conn: DuckDBConnection, dataDir: string, tab
     try {
       const { columns, rows } = await cleanAemoCsv(csvPath, cleanPath);
 
-      const derived = columns.includes('SETTLEMENTDATE')
-        ? `, try_strptime(SETTLEMENTDATE, '%Y/%m/%d %H:%M:%S') - INTERVAL 10 HOUR AS INTERVAL_END_UTC`
+      const timeCol = table in TIME_COL ? TIME_COL[table] : 'SETTLEMENTDATE';
+      const derived = timeCol && columns.includes(timeCol)
+        ? `, try_strptime(${timeCol}, '%Y/%m/%d %H:%M:%S') - INTERVAL 10 HOUR AS INTERVAL_END_UTC`
         : '';
+      const where = LOAD_WHERE[table] ? `WHERE ${LOAD_WHERE[table]}` : '';
       const tmpOut = `${out}.tmp`;
       await conn.run(`
         COPY (
@@ -124,6 +141,7 @@ export async function backfillMonth(conn: DuckDBConnection, dataDir: string, tab
           FROM read_csv(${sqlLit(cleanPath)},
                         header = true, all_varchar = true,
                         delim = ',', quote = '"', escape = '"')
+          ${where}
         ) TO ${sqlLit(tmpOut)} (FORMAT parquet, COMPRESSION zstd)
       `);
       await rename(tmpOut, out);

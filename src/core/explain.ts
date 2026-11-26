@@ -6,6 +6,7 @@ import { toUtcSql } from './time.js';
 import { join } from 'node:path';
 import { exists } from '../ingest/write.js';
 import { DATA, genByFuelSql } from './queries.js';
+import { bidDayLoaded, bidsLoaded, CHEAP, HIGH, loadOffers, loadRebids, NEAR_PRICE, nearPrice, offerChanges, toStack } from './bids.js';
 
 type Row = Record<string, unknown>;
 const num = (v: unknown) => (v === null || v === undefined ? null : Number(v));
@@ -194,18 +195,126 @@ export async function explainInterval(region: string, interval: string) {
     }
   }
 
+  // 8. Offers and rebids (needs BIDDAYOFFER / BIDPEROFFER_D)
+  const bids = await bidEvidence(region, end, rrp);
+  findings.push(...bids.findings);
+
   return {
     found: true as const,
     region,
-    interval_end_nem: `${regions[0] ? '' : ''}${new Date(end + 10 * 3_600_000).toISOString().slice(0, 16).replace('T', ' ')} NEM`,
+    interval_end_nem: `${new Date(end + 10 * 3_600_000).toISOString().slice(0, 16).replace('T', ' ')} NEM`,
     findings,
     regions,
     trajectory,
     links,
     binding_constraints: cons.rows,
+    generation_mix,
+    offers: bids.offers,
+    offer_changes: bids.offer_changes,
+    offers_near_price: bids.offers_near_price,
+    rebids: bids.rebids,
     not_yet_available: [
       ...(generation_mix ? [] : ['Unit output: backfill DISPATCH_UNIT_SCADA (and run `pnpm fuel` for fuel types).']),
-      'Price setter and rebids (whose offer set the price, and why it changed): M5 bids.',
+      ...bids.missing,
+      'Price setter (whose offer set the price): needs the NEMDE NemPriceSetter files, not loaded yet.',
     ],
   };
+}
+
+const VARIABLE = new Set(['solar', 'wind']);
+const fmtMw = (v: number) => `${Math.round(Math.abs(v)).toLocaleString('en-AU')} MW`;
+const clip = (s: unknown, n = 120) => {
+  const t = String(s ?? '').trim();
+  return t.length > n ? `${t.slice(0, n - 1)}…` : t;
+};
+
+/** Offer stack now vs an hour earlier, the biggest offer changes, rebids in the 2 h before, and units offered near the price. */
+export async function bidEvidence(region: string, end: number, rrp: number) {
+  const empty = { findings: [] as Finding[], offers: null, offer_changes: null, offers_near_price: null, rebids: null };
+  const loaded = await bidsLoaded();
+  if (!loaded.units || !loaded.dayoffer) {
+    return { ...empty, missing: ['Offers and rebids: backfill BIDDAYOFFER and BIDPEROFFER_D (and DUDETAILSUMMARY).'] };
+  }
+  const findings: Finding[] = [];
+  const missing: string[] = [];
+
+  // Rebids submitted in the 2 hours up to the interval end (a rebid can only affect intervals after it).
+  const rebids = await loadRebids({ region, n: 200 }, end - 2 * 3_600_000, end);
+  const rebidBy = new Map<string, Row[]>();
+  for (const r of rebids) {
+    const k = String(r.duid);
+    if (!rebidBy.has(k)) rebidBy.set(k, []);
+    rebidBy.get(k)!.push(r);
+  }
+
+  let offers = null, offer_changes = null, offers_near_price = null;
+  if (!loaded.peroffer) {
+    missing.push('Offered MW per band: backfill BIDPEROFFER_D.');
+  } else {
+    const o = await loadOffers({ region }, end, { rrp, compareMs: end - 3_600_000 });
+    if (!o.now.length) {
+      missing.push(`Offers for trading day ${o.trading_day} are not loaded (AEMO publishes bids the next day; backfill BIDDAYOFFER and BIDPEROFFER_D for that month).`);
+    } else {
+      const now = toStack(o.now);
+      const then = o.then?.length ? toStack(o.then) : null;
+      offers = { interval_nem: o.interval_nem, now, hour_earlier: then };
+      findings.push({
+        fact: `Offers in ${region} for this interval: ${fmtMw(now.available_mw)} available from ${now.units} scheduled units; ` +
+          `${fmtMw(now.below_price_mw ?? 0)} priced below the ${fmt$(rrp)} price and ${fmtMw(now.high_mw)} at ${fmt$(HIGH)} or more.` +
+          (then ? ` An hour earlier: ${fmtMw(then.available_mw)} available, ${fmtMw(then.high_mw)} at ${fmt$(HIGH)} or more.` : ''),
+        evidence: ['offers'],
+      });
+
+      if (o.then?.length) {
+        offer_changes = offerChanges(o.now, o.then).map((c) => ({ ...c, rebids_in_window: rebidBy.get(c.duid)?.length ?? 0 }));
+        // Wind and solar availability follows the weather (and sunset), so leave them out of the narrative.
+        const moved = offer_changes.filter((c) => !VARIABLE.has(String(c.fuel_group)) && (c.cheap_change_mw <= -20 || c.high_change_mw >= 20 || c.maxavail_change_mw <= -20));
+        if (moved.length) {
+          findings.push({
+            fact: `Largest offer changes since an hour earlier (excluding wind and solar): ` +
+              moved.slice(0, 5).map((c) => {
+                const parts = [
+                  c.cheap_change_mw <= -20 ? `${fmtMw(c.cheap_change_mw)} fewer at ≤${fmt$(CHEAP)}` : '',
+                  c.high_change_mw >= 20 ? `${fmtMw(c.high_change_mw)} more at ≥${fmt$(HIGH)}` : '',
+                  c.maxavail_change_mw <= -20 ? `availability down ${fmtMw(c.maxavail_change_mw)}` : '',
+                ].filter(Boolean).join(', ');
+                const rb = rebidBy.get(c.duid)?.at(-1);
+                return `${c.duid}${c.station_name ? ` (${c.station_name})` : ''}: ${parts}` +
+                  (rb ? `; rebid ${String(rb.offered_nem).slice(11, 16)}${rb.explanation ? ` "${clip(rb.explanation)}"` : ''}` : '');
+              }).join('; ') +
+              '. This compares the offers applied to the two intervals; it shows what changed, not why.',
+            evidence: ['offer_changes', 'rebids'],
+          });
+        }
+      }
+
+      offers_near_price = nearPrice(o.now, rrp).slice(0, 10);
+      if (offers_near_price.length) {
+        const names = [...new Set(offers_near_price.map((x) => x.duid))].slice(0, 5);
+        findings.push({
+          fact: `Units with capacity offered within ${Math.round(NEAR_PRICE * 100)}% of the price: ${names.join(', ')}. ` +
+            'These are candidates only: loss factors shift offer prices before dispatch compares them, and the price setter is not identified here.',
+          evidence: ['offers_near_price'],
+        });
+      }
+    }
+  }
+
+  if (rebids.length) {
+    const units = [...rebidBy.keys()];
+    const latest = [...rebids].reverse().filter((r, i, a) => a.findIndex((x) => x.duid === r.duid) === i).slice(0, 5);
+    findings.push({
+      fact: `${units.length} unit(s) in ${region} rebid energy offers in the 2 hours before this interval (${rebids.length} rebid(s)). Latest: ` +
+        latest.map((r) => `${r.duid} at ${String(r.offered_nem).slice(11, 16)}` +
+          (r.rebid_category ? ` [${r.rebid_category}]` : '') + (r.explanation ? ` "${clip(r.explanation, 80)}"` : '')).join('; ') +
+        '. Rebid explanations are written by participants and not validated by AEMO.',
+      evidence: ['rebids'],
+    });
+  } else if (await bidDayLoaded(end)) {
+    findings.push({ fact: `No energy rebids by ${region} units in the 2 hours before this interval.`, evidence: ['rebids'] });
+  } else {
+    missing.push('Rebids: BIDDAYOFFER is not loaded for this trading day.');
+  }
+
+  return { findings, offers, offer_changes, offers_near_price, rebids, missing };
 }

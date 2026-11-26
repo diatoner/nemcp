@@ -15,6 +15,7 @@ import {interconnectorsSql} from '../core/queries.js';
 import { loadConstraints } from '../core/constraints.js';
 import { explainInterval } from '../core/explain.js';
 import { priceRunsSql, violationsSql } from '../core/queries.js';
+import { bidsLoaded, hasEntryType, loadOffers, loadRebids, nearPrice, offerChanges, toStack } from '../core/bids.js';
 import { ingestNotices } from '../ingest/notices.js';
 
 const REGIONS = ['NSW1', 'QLD1', 'SA1', 'TAS1', 'VIC1'] as const;
@@ -330,7 +331,8 @@ server.registerTool(
     title: 'Explain a NEM interval',
     description:
       'Evidence pack for one region at one 5-minute interval: every region\'s price and demand, the price over the ' +
-      'previous hour, links into the region (flow vs limits, limiting constraint), binding network constraints, and ' +
+      'previous hour, links into the region (flow vs limits, limiting constraint), binding network constraints, ' +
+      'generation mix, the offer stack now vs an hour earlier, rebids in the 2 hours before, and ' +
       'deterministic findings computed from that evidence. Narrate the findings; do not add causes they do not support.',
     inputSchema: {
       region: z.enum(REGIONS),
@@ -348,6 +350,7 @@ server.registerTool(
         'findings are computed by the server from the evidence fields named in each finding; treat them as the factual basis.',
         'Constraint descriptions use the latest GENCONDATA version.',
         'Unit-level and FCAS constraints are excluded here; use get_constraints with include_unit_limits for those.',
+        'Offer findings describe what was offered and what changed, not why; rebid explanations are participant-written.',
       ],
     }, interval);
   },
@@ -435,6 +438,120 @@ server.registerTool(
         'Coverage: NEMWeb keeps about two months of notices; older events may have none.',
       ],
     }, to);
+  },
+);
+
+const BID_CAVEATS = [
+  'Bids are public the day after (from about 4am NEM), so today\'s offers are never available.',
+  'Price bands are fixed for each trading day once bids close the day before; rebids only move MW between bands.',
+  'mw per band is effective: bands fill from the cheapest and are capped by MAXAVAIL. Ramp rates, constraints and ' +
+    'semi-scheduled forecasts (UIGF) can limit dispatch further, so offered MW is not dispatchable MW.',
+  'Offer prices are as submitted; dispatch adjusts them by loss factors, so compare with the regional price approximately.',
+];
+
+server.registerTool(
+  'get_bids',
+  {
+    title: 'NEM energy offers (bid stack)',
+    description:
+      'Energy offers applied at one 5-minute interval: for a region, the supply curve (MW offered per price range, ' +
+      'cumulative) plus the largest units; for a unit, its 10 price bands and the MW in each. Optionally compares ' +
+      'with the offers an hour earlier. Use to see how much capacity was offered cheaply versus at high prices.',
+    inputSchema: {
+      interval: z.string().describe('Interval END time (period-ending), ISO 8601 with offset, e.g. 2026-01-26T19:30:00+10:00'),
+      region: z.enum(REGIONS).optional().describe('Region bid stack (one of region or duid)'),
+      duid: z.string().optional().describe('One unit, e.g. "TORRB2" (find DUIDs with lookup_unit)'),
+      compare_hour_earlier: z.boolean().default(false),
+      include_loads: z.boolean().default(false).describe('Include demand-side (LOAD direction) bids, e.g. battery charging'),
+      n: z.number().int().min(1).max(200).default(20).describe('Units to list for a region'),
+    },
+  },
+  async ({ interval, region, duid, compare_hour_earlier, include_loads, n }) => {
+    if (!region === !duid) throw new Error('Provide exactly one of `region` or `duid`.');
+    const end = Date.parse(interval);
+    if (Number.isNaN(end)) throw new Error(`Invalid interval: ${interval}`);
+    const loaded = await bidsLoaded();
+    if (!loaded.dayoffer || !loaded.peroffer || (region && !loaded.units)) {
+      return respond({
+        rows: [],
+        caveats: ['Bid data not loaded. Run: pnpm backfill --tables=BIDDAYOFFER,BIDPEROFFER_D --from=YYYY-MM --to=YYYY-MM' +
+          (loaded.units ? '' : ' (and DUDETAILSUMMARY for regions)')],
+      });
+    }
+    const unitRegion = duid
+      ? (await query(`SELECT any_value(REGIONID) AS r FROM ${pq('dudetailsummary')} WHERE DUID = $duid`, { duid }).catch(() => []))[0]?.r
+      : region;
+    const [px] = unitRegion ? await query(regionsAtSql, { at: toUtcSql(interval) }).then((rs) => rs.filter((r) => r.region === unitRegion)) : [];
+    const rrp = px ? Number(px.rrp) : null;
+
+    const o = await loadOffers({ region, duid }, end, { rrp, compareMs: compare_hour_earlier ? end - 3_600_000 : undefined });
+    const keep = (u: { side: string }) => include_loads || u.side === 'GEN';
+    const caveats = [...BID_CAVEATS];
+    if (!o.now.length) {
+      caveats.unshift(`No offers found for trading day ${o.trading_day}. Bids for that month may not be backfilled yet, ` +
+        'or the unit/region had no energy offers. Call get_coverage for dispatch data; bid data has no coverage tool yet.');
+    }
+    caveats.push('cheap_mw: bands ≤ $300/MWh; high_mw: bands ≥ $5,000/MWh; below_price_mw: bands below the regional price.');
+
+    const body: Record<string, unknown> = {
+      units: { '*_mw': 'MW', price: '$/MWh' },
+      interval_nem: o.interval_nem, trading_day: o.trading_day,
+      region: unitRegion ?? null, regional_price: rrp,
+    };
+    if (region) {
+      body.stack = toStack(o.now);
+      if (o.then) body.stack_hour_earlier = toStack(o.then);
+      body.top_units = o.now.filter(keep).slice(0, n);
+      body.units_total = o.now.filter(keep).length;
+      if (o.then) body.offer_changes = offerChanges(o.now, o.then).slice(0, n);
+      if (rrp !== null) body.offers_near_price = nearPrice(o.now, rrp).slice(0, n);
+    } else {
+      body.offers = o.now.filter(keep);
+      if (o.then) body.offers_hour_earlier = o.then.filter(keep);
+    }
+    return respond({ ...body, caveats }, interval);
+  },
+);
+
+server.registerTool(
+  'get_rebids',
+  {
+    title: 'NEM energy rebids',
+    description:
+      'Energy rebids submitted in a time window, for a region or a unit: when each was submitted, the trading day it ' +
+      'applies to, the rebid category and the participant\'s explanation. Use with explain_interval or get_bids to ' +
+      'line up rebids with price events.',
+    inputSchema: {
+      ...range,
+      region: z.enum(REGIONS).optional(),
+      duid: z.string().optional(),
+      include_daily: z.boolean().default(false).describe('Also list daily bids (submitted before bids close), not only rebids'),
+      n: z.number().int().min(1).max(500).default(100),
+    },
+  },
+  async ({ from, to, region, duid, include_daily, n }) => {
+    const loaded = await bidsLoaded();
+    if (!loaded.dayoffer || (region && !loaded.units)) {
+      return respond({ rows: [], caveats: ['Bid data not loaded. Run: pnpm backfill --tables=BIDDAYOFFER --from=YYYY-MM --to=YYYY-MM'] });
+    }
+    const fromMs = Date.parse(from), toMs = Date.parse(to);
+    if (Number.isNaN(fromMs) || Number.isNaN(toMs)) throw new Error('Invalid from/to');
+    if (toMs - fromMs > 31 * 24 * 3_600_000) throw new Error('Window too long: use 31 days or less.');
+    const rows = await loadRebids({ region, duid, includeDaily: include_daily, n: n + 1 }, fromMs, toMs);
+    const truncated = rows.length > n;
+    const shown = rows.slice(0, n);
+    const perUnit = Object.entries(shown.reduce<Record<string, number>>((m, r) => ((m[String(r.duid)] = (m[String(r.duid)] ?? 0) + 1), m), {}))
+      .sort((a, b) => b[1] - a[1]).slice(0, 15).map(([d, c]) => ({ duid: d, rebids: c }));
+    const caveats = [
+      'offered_nem is when the bid was submitted (NEM time); a rebid only affects intervals after it.',
+      'explanation, rebid_category and the event/aware/decision times are provided by the participant and not validated by AEMO.',
+      'Rebids move MW between a trading day\'s fixed price bands; use get_bids to see the effect on the offer stack.',
+      'Bids are published the day after, so the most recent day is not available.',
+    ];
+    if (!(await hasEntryType()) && !include_daily) caveats.push('ENTRYTYPE not in the loaded data, so daily bids could not be filtered out.');
+    if (truncated) caveats.push(`Showing the first ${n} in time order; narrow the window or filter by region or duid.`);
+    if (!rows.length) caveats.unshift('No rebids in this window (or bids are not loaded for these days).');
+    return respond({ from, to, region: region ?? null, duid: duid ?? null, rebids_by_unit: perUnit, rows: shown, truncated, caveats }, to);
   },
 );
 

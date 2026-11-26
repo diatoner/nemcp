@@ -4,7 +4,6 @@ import { pipeline } from 'node:stream/promises';
 import { createHash } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
 import { mkdir, rename, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { DuckDBConnection } from '@duckdb/node-api';
@@ -16,8 +15,6 @@ const sqlLit = (s: string) => `'${s.replace(/'/g, "''")}'`;
 
 /** MMS table name → our data folder. */
 export const TABLE_DIRS: Record<string, string> = {
-  BIDDAYOFFER: 'biddayoffer',
-  BIDPEROFFER_D: 'bidperoffer_d',
   DISPATCHPRICE: 'dispatch_price',
   DISPATCHREGIONSUM: 'dispatch_regionsum',
   DISPATCHINTERCONNECTORRES: 'dispatch_interconnectorres',
@@ -29,14 +26,22 @@ export const TABLE_DIRS: Record<string, string> = {
   SPDCONNECTIONPOINTCONSTRAINT: 'spdconnectionpointconstraint',
   SPDINTERCONNECTORCONSTRAINT: 'spdinterconnectorconstraint',
   SPDREGIONCONSTRAINT: 'spdregionconstraint',
-  MARKETNOTICEDATA: 'marketnoticedata',
+  BIDDAYOFFER: 'biddayoffer',
+  BIDPEROFFER_D: 'bidperoffer_d',
 };
 
-/** Row filters applied while loading (bid tables are mostly FCAS rows we don't use yet). */
-const LOAD_WHERE: Record<string, string> = {
-  BIDDAYOFFER: `BIDTYPE = 'ENERGY'`,
-  BIDPEROFFER_D: `BIDTYPE = 'ENERGY'`,
+/**
+ * Rows to keep, applied while streaming (before anything is written to disk).
+ * Bid tables are mostly FCAS rows we don't use yet; BIDPEROFFER_D unzips to several GB a month.
+ */
+export interface RowFilter { column: string; value: string }
+const ROW_FILTER: Record<string, RowFilter> = {
+  BIDDAYOFFER: { column: 'BIDTYPE', value: 'ENERGY' },
+  BIDPEROFFER_D: { column: 'BIDTYPE', value: 'ENERGY' },
 };
+
+/** Scratch space for downloads: on the data volume by default, not the (often small) system temp dir. */
+export const tmpDirFor = (dataDir: string) => process.env.NEM_TMP_DIR ?? join(dataDir, '_tmp');
 
 /**
  * Column that INTERVAL_END_UTC is derived from (period-ending NEM time). Default SETTLEMENTDATE.
@@ -69,32 +74,34 @@ async function readLine(path: string, lineNo: number): Promise<string> {
   throw new Error(`${path} has fewer than ${lineNo} lines`);
 }
 
-/** Stream a (possibly large) archive zip to disk, hash it, and extract its CSV with `unzip -p`. */
-async function downloadCsv(url: string) {
+/** Stream an archive zip to disk and hash it. The CSV is never extracted to disk: see unzipStream. */
+export async function downloadZip(url: string, tmpDir: string) {
   const res = await fetch(url, { headers: { 'User-Agent': 'nem-mcp (public-utility prototype)' } });
   if (!res.ok || !res.body) throw new Error(`HTTP ${res.status} fetching ${url}`);
 
-  const base = join(tmpdir(), `nem-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+  await mkdir(tmpDir, { recursive: true });
+  const base = join(tmpDir, `nem-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
   const zipPath = `${base}.zip`;
-  const csvPath = `${base}.csv`;
-
   const hash = createHash('sha256');
   const body = Readable.fromWeb(res.body as import('node:stream/web').ReadableStream<Uint8Array>);
   body.on('data', (chunk: Buffer) => hash.update(chunk));
-  await pipeline(body, createWriteStream(zipPath));
-  const sha256 = hash.digest('hex');
-
   try {
-    const p = spawn('unzip', ['-p', zipPath], { stdio: ['ignore', 'pipe', 'inherit'] });
-    const exited = new Promise<void>((resolve, reject) => {
-      p.on('error', reject);
-      p.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`unzip exited ${code} for ${url}`))));
-    });
-    await Promise.all([pipeline(p.stdout, createWriteStream(csvPath)), exited]);
-  } finally {
+    await pipeline(body, createWriteStream(zipPath));
+  } catch (err) {
     await rm(zipPath, { force: true });
+    throw err;
   }
-  return { csvPath, sha256 };
+  return { base, zipPath, sha256: hash.digest('hex') };
+}
+
+/** `unzip -p` as a stream, plus a promise that rejects if unzip fails. */
+export function unzipStream(zipPath: string) {
+  const p = spawn('unzip', ['-p', zipPath], { stdio: ['ignore', 'pipe', 'inherit'] });
+  const exited = new Promise<void>((resolve, reject) => {
+    p.on('error', reject);
+    p.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`unzip exited ${code} for ${zipPath}`))));
+  });
+  return { stdout: p.stdout, exited, kill: () => p.kill() };
 }
 
 /** Load one monthly MMSDM table into data/<table>/archive/YYYY-MM_FILEnn.parquet. */
@@ -121,38 +128,53 @@ export async function backfillMonth(conn: DuckDBConnection, dataDir: string, tab
     const out = join(outDir, `${ym}_FILE${String(i + 1).padStart(2, '0')}.parquet`);
     if (await exists(out)) continue;
 
-    const { csvPath, sha256 } = await downloadCsv(url);
-    const cleanPath = `${csvPath}.clean.csv`;
+    const { base, zipPath, sha256 } = await downloadZip(url, tmpDirFor(dataDir));
+    const cleanPath = `${base}.clean.csv`;
     try {
-      const { columns, rows } = await cleanAemoCsv(csvPath, cleanPath);
+      const unz = unzipStream(zipPath);
+      let cleaned: { columns: string[]; rows: number };
+      try {
+        [cleaned] = await Promise.all([cleanAemoCsv(unz.stdout, cleanPath, ROW_FILTER[table]), unz.exited]);
+      } catch (err) {
+        unz.kill();
+        throw err;
+      }
+      await rm(zipPath, { force: true });
+      const { columns, rows } = cleaned;
 
       const timeCol = table in TIME_COL ? TIME_COL[table] : 'SETTLEMENTDATE';
-      const derived = timeCol && columns.includes(timeCol)
-        ? `, try_strptime(${timeCol}, '%Y/%m/%d %H:%M:%S') - INTERVAL 10 HOUR AS INTERVAL_END_UTC`
-        : '';
-      const where = LOAD_WHERE[table] ? `WHERE ${LOAD_WHERE[table]}` : '';
-      const tmpOut = `${out}.tmp`;
-      await conn.run(`
-        COPY (
-          SELECT *,
-                 ${sqlLit(url)}                     AS SOURCE_URL,
-                 ${sqlLit(sha256)}                  AS SOURCE_SHA256
-                 ${derived}
-          FROM read_csv(${sqlLit(cleanPath)},
-                        header = true, all_varchar = true,
-                        delim = ',', quote = '"', escape = '"')
-          ${where}
-        ) TO ${sqlLit(tmpOut)} (FORMAT parquet, COMPRESSION zstd)
-      `);
-      await rename(tmpOut, out);
+      await writeCleanParquet(conn, cleanPath, out, { url, sha256, timeCol, columns });
       written++;
       console.error(`wrote ${out} (${rows} rows)`);
     } finally {
-      await rm(csvPath, { force: true });
+      await rm(zipPath, { force: true });
       await rm(cleanPath, { force: true });
     }
   }
   return written;
+}
+
+/** Clean CSV → Parquet (all VARCHAR) with provenance, written to a temp name then renamed. */
+export async function writeCleanParquet(
+  conn: DuckDBConnection, cleanPath: string, out: string,
+  o: { url: string; sha256: string; timeCol: string | null; columns: string[] },
+) {
+  const derived = o.timeCol && o.columns.includes(o.timeCol)
+    ? `, try_strptime(${o.timeCol}, '%Y/%m/%d %H:%M:%S') - INTERVAL 10 HOUR AS INTERVAL_END_UTC`
+    : '';
+  const tmpOut = `${out}.tmp`;
+  await conn.run(`
+    COPY (
+      SELECT *,
+             ${sqlLit(o.url)}    AS SOURCE_URL,
+             ${sqlLit(o.sha256)} AS SOURCE_SHA256
+             ${derived}
+      FROM read_csv(${sqlLit(cleanPath)},
+                    header = true, all_varchar = true,
+                    delim = ',', quote = '"', escape = '"')
+    ) TO ${sqlLit(tmpOut)} (FORMAT parquet, COMPRESSION zstd)
+  `);
+  await rename(tmpOut, out);
 }
 
 const csvField = (s: string) => `"${s.replace(/"/g, '""')}"`;
@@ -160,14 +182,17 @@ const csvField = (s: string) => `"${s.replace(/"/g, '""')}"`;
 /**
  * Stream an AEMO single-table CSV into a clean CSV: header from the I row,
  * only D rows, prefix columns dropped, SOURCE_ROW = exact source line number.
+ * `input` is a file path or a stream (e.g. straight from `unzip -p`); `keep` drops non-matching rows.
  */
-export async function cleanAemoCsv(rawPath: string, cleanPath: string) {
-  const rl = createInterface({ input: createReadStream(rawPath), crlfDelay: Infinity });
+export async function cleanAemoCsv(input: string | NodeJS.ReadableStream, cleanPath: string, keep?: RowFilter) {
+  const rawPath = typeof input === 'string' ? input : 'stream';
+  const rl = createInterface({ input: typeof input === 'string' ? createReadStream(input) : input, crlfDelay: Infinity });
   const out = createWriteStream(cleanPath);
   const write = (s: string) =>
     out.write(s) ? Promise.resolve() : new Promise<void>((r) => out.once('drain', () => r()));
 
   let columns: string[] | undefined;
+  let keepIdx = -1;
   let lineNo = 0;
   let rows = 0;
 
@@ -178,6 +203,10 @@ export async function cleanAemoCsv(rawPath: string, cleanPath: string) {
     if (f[0] === 'I') {
       if (columns) throw new Error(`Second I row at line ${lineNo} of ${rawPath}; needs the multi-table parser`);
       columns = f.slice(4).map((c) => c.trim().toUpperCase());
+      if (keep) {
+        keepIdx = columns.indexOf(keep.column.toUpperCase());
+        if (keepIdx < 0) throw new Error(`Filter column ${keep.column} not in ${rawPath}`);
+      }
       await write([...columns, 'SOURCE_ROW'].map(csvField).join(',') + '\n');
     } else if (f[0] === 'D') {
       if (!columns) throw new Error(`D row before I row at line ${lineNo} of ${rawPath}`);
@@ -185,6 +214,7 @@ export async function cleanAemoCsv(rawPath: string, cleanPath: string) {
       if (values.length !== columns.length) {
         throw new Error(`Line ${lineNo}: ${values.length} values vs ${columns.length} columns`);
       }
+      if (keep && values[keepIdx] !== keep.value) continue;
       await write([...values, String(lineNo)].map(csvField).join(',') + '\n');
       rows++;
     }
@@ -194,4 +224,65 @@ export async function cleanAemoCsv(rawPath: string, cleanPath: string) {
   return { columns, rows };
 }
 
-export { NEMWEB_BASE };
+export interface SplitTarget { cleanPath: string; keep?: RowFilter }
+
+/**
+ * Stream a multi-table AEMO CSV (e.g. a daily report) and write only the requested tables, each to its own
+ * clean CSV, with the same format as cleanAemoCsv. Tables are matched on the I/D row's table field (column 3).
+ * Returns per-table columns and row counts, plus every table name seen (to diagnose naming surprises).
+ */
+export async function splitAemoCsv(input: string | NodeJS.ReadableStream, targets: Record<string, SplitTarget>) {
+  const rl = createInterface({ input: typeof input === 'string' ? createReadStream(input) : input, crlfDelay: Infinity });
+  const want = new Map(Object.entries(targets).map(([k, v]) => [k.toUpperCase(), v]));
+  const state = new Map<string, { out: NodeJS.WritableStream; columns: string[]; keepIdx: number; keepValue?: string; rows: number }>();
+  const seen = new Set<string>();
+  let lineNo = 0;
+
+  const write = (out: NodeJS.WritableStream, s: string) =>
+    out.write(s) ? Promise.resolve() : new Promise<void>((r) => out.once('drain', () => r()));
+
+  for await (const line of rl) {
+    lineNo++;
+    if (!line) continue;
+    const f = splitCsvLine(line);
+    if (f[0] !== 'I' && f[0] !== 'D') continue;
+    const table = (f[2] ?? '').trim().toUpperCase();
+    seen.add(table);
+    const target = want.get(table);
+    if (!target) continue;
+
+    if (f[0] === 'I') {
+      const columns = f.slice(4).map((c) => c.trim().toUpperCase());
+      const prev = state.get(table);
+      if (prev) {
+        if (prev.columns.join() !== columns.join()) throw new Error(`Table ${table} changes columns at line ${lineNo}`);
+        continue;
+      }
+      let keepIdx = -1;
+      if (target.keep) {
+        keepIdx = columns.indexOf(target.keep.column.toUpperCase());
+        if (keepIdx < 0) throw new Error(`Filter column ${target.keep.column} not in ${table}`);
+      }
+      const out = createWriteStream(target.cleanPath);
+      await write(out, [...columns, 'SOURCE_ROW'].map(csvField).join(',') + '\n');
+      state.set(table, { out, columns, keepIdx, keepValue: target.keep?.value, rows: 0 });
+    } else {
+      const st = state.get(table);
+      if (!st) throw new Error(`D row before I row for ${table} at line ${lineNo}`);
+      const values = f.slice(4);
+      if (values.length !== st.columns.length) throw new Error(`${table} line ${lineNo}: ${values.length} values vs ${st.columns.length} columns`);
+      if (st.keepIdx >= 0 && values[st.keepIdx] !== st.keepValue) continue;
+      await write(st.out, [...values, String(lineNo)].map(csvField).join(',') + '\n');
+      st.rows++;
+    }
+  }
+  for (const st of state.values()) {
+    await new Promise<void>((resolve, reject) => st.out.end((err?: Error | null) => (err ? reject(err) : resolve())));
+  }
+  const result: Record<string, { columns: string[]; rows: number } | null> = {};
+  for (const k of want.keys()) {
+    const st = state.get(k);
+    result[k] = st ? { columns: st.columns, rows: st.rows } : null;
+  }
+  return { tables: result, seen: [...seen] };
+}

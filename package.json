@@ -14,8 +14,10 @@
   },
   "scripts": {
     "ingest": "tsx src/ingest/cli.ts",
+    "bids-daily": "tsx src/ingest/bidsDaily.ts",
     "backfill": "tsx src/ingest/backfill.ts",
     "compact": "tsx src/ingest/compact.ts",
+    "ingest-archive": "tsx src/ingest/archive.ts",
     "fuel": "tsx src/ingest/fuel.ts",
     "server": "tsx src/server/index.ts",
     "test": "vitest run",

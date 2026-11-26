@@ -131,6 +131,27 @@ export async function explainInterval(region: string, interval: string) {
       findings.push({ fact: `${label} could not import into ${region} (limit 0 MW)${by}.`, evidence: ev });
     } else if (l.import_capped) {
       findings.push({ fact: `${label} was at its import limit, ${l.flow_into_region_mw} MW into ${region}, set${by}.`, evidence: ev });
+    } else if (l.flow_into_region_mw < -1) {
+      // Exporting without being at a limit. Against the price gradient, say so, and name any binding constraint
+      // that has this link on its left-hand side together with other links (it couples their flows).
+      const counter = l.neighbour_rrp !== null && rrp - l.neighbour_rrp > 100;
+      const coupled = cons.rows
+        .map((c) => ({ c: c as Row, terms: ((c as Row).terms as Row[] | undefined) ?? [] }))
+        .filter(({ terms }) => terms.some((t) => t.kind === 'interconnector' && t.term_id === l.interconnector_id)
+          && terms.some((t) => t.kind === 'interconnector' && t.term_id !== l.interconnector_id))
+        .slice(0, 2);
+      const coupling = coupled.map(({ c, terms }) =>
+        `${c.constraint_id} (${terms.filter((t) => t.kind === 'interconnector').map((t) => `${t.term_id} ×${t.factor}`).join(', ')})`);
+      findings.push({
+        fact: `${label} carried ${Math.abs(l.flow_into_region_mw)} MW out of ${region} to ${l.neighbour}` +
+          (l.neighbour_rrp !== null ? ` (${fmt$(l.neighbour_rrp)})` : '') +
+          ` without being at a limit (it could have imported up to ${l.max_into_region_mw} MW).` +
+          (counter ? ` This is a counter-price flow: power left ${region} for a lower-priced region.` : '') +
+          (coupling.length
+            ? ` It is on the left-hand side of binding constraint${coupling.length > 1 ? 's' : ''} ${coupling.join('; ')}, which tie${coupling.length > 1 ? '' : 's'} its flow to other links.`
+            : ''),
+        evidence: coupling.length ? ['links', 'binding_constraints'] : ['links'],
+      });
     } else {
       findings.push({
         fact: `${label} had spare import capacity: ${l.flow_into_region_mw} MW of up to ${l.max_into_region_mw} MW into ${region}.`,
@@ -244,8 +265,8 @@ const clip = (s: unknown, n = 120) => {
 export async function bidEvidence(region: string, end: number, rrp: number) {
   const empty = { findings: [] as Finding[], offers: null, offer_changes: null, offers_near_price: null, rebids: null };
   const loaded = await bidsLoaded();
-  if (!loaded.units || !loaded.dayoffer) {
-    return { ...empty, missing: ['Offers and rebids: backfill BIDDAYOFFER and BIDPEROFFER_D (and DUDETAILSUMMARY).'] };
+  if (!loaded.units || !loaded.prices) {
+    return { ...empty, missing: ['Offers and rebids: backfill BIDDAYOFFER and BIDPEROFFER_D (and DUDETAILSUMMARY), or run pnpm bids-daily.'] };
   }
   const findings: Finding[] = [];
   const missing: string[] = [];
@@ -253,9 +274,12 @@ export async function bidEvidence(region: string, end: number, rrp: number) {
   // Rebids submitted in the 2 hours before dispatch ran for this interval (at its start, end − 5 min);
   // anything later can only affect later intervals. Newest first, so a busy window never drops the closest ones.
   // A bidirectional unit's rebid has a GEN and a LOAD row with the same time: count it once.
+  const rebidsLoaded = loaded.dayoffer && (await bidDayLoaded(end));
   const REBID_CAP = 4000;
   const dispatchMs = end - 300_000;
-  const rebidRows = (await loadRebids({ region, n: REBID_CAP, latest: true }, dispatchMs - 2 * 3_600_000, dispatchMs))
+  const rebidRows = (loaded.dayoffer
+    ? await loadRebids({ region, n: REBID_CAP, latest: true }, dispatchMs - 2 * 3_600_000, dispatchMs)
+    : [])
     .filter((r, i, a) => i === 0 || !(a[i - 1].duid === r.duid && a[i - 1].offered_nem === r.offered_nem));
   const rebidBy = new Map<string, Row[]>();
   for (const r of rebidRows) {
@@ -270,7 +294,7 @@ export async function bidEvidence(region: string, end: number, rrp: number) {
   } else {
     const o = await loadOffers({ region }, end, { rrp, compareMs: end - 3_600_000 });
     if (!o.now.length) {
-      missing.push(`Offers for trading day ${o.trading_day} are not loaded (AEMO publishes bids the next day; backfill BIDDAYOFFER and BIDPEROFFER_D for that month).`);
+      missing.push(`Offers for trading day ${o.trading_day} are not loaded (AEMO publishes bids the next day; backfill BIDDAYOFFER and BIDPEROFFER_D for that month, or run pnpm bids-daily for recent days).`);
     } else {
       const firm = (u: UnitOffer) => !isVariable(u);
       const now = toStack(o.now, firm);
@@ -286,7 +310,7 @@ export async function bidEvidence(region: string, end: number, rrp: number) {
       });
 
       if (o.then?.length) {
-        const all = offerChanges(o.now, o.then).map((c) => ({ ...c, rebids_in_window: rebidBy.get(c.duid)?.length ?? 0 }));
+        const all = offerChanges(o.now, o.then).map((c) => ({...c, rebids_in_window: rebidsLoaded ? (rebidBy.get(c.duid)?.length ?? 0) : null}));
         // Wind and solar availability follows the weather (and sunset), so leave them out of the narrative.
         const firmCh = all.filter((c) => !VARIABLE.has(String(c.fuel_group)));
         offer_changes = all.slice(0, 20);
@@ -354,10 +378,10 @@ export async function bidEvidence(region: string, end: number, rrp: number) {
         '. Rebid explanations are written by participants and not validated by AEMO.',
       evidence: ['rebids'],
     });
-  } else if (await bidDayLoaded(end)) {
+  } else if (loaded.dayoffer && (await bidDayLoaded(end))) {
     findings.push({ fact: `No energy rebids by ${region} units in the 2 hours before dispatch for this interval.`, evidence: ['rebids'] });
   } else {
-    missing.push('Rebids: BIDDAYOFFER is not loaded for this trading day.');
+    missing.push('Rebids: BIDDAYOFFER is not loaded for this trading day (daily reports carry offers only; rebids arrive with the monthly archive).');
   }
 
   return { findings, offers, offer_changes, offers_near_price, rebids, missing };

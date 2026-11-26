@@ -32,16 +32,34 @@ const has = (t: string) => exists(join(DATA, t));
 
 const colCache = new Map<string, Set<string>>();
 /** Column names of a loaded table (cached); AEMO adds columns over time, so optional ones are detected. */
-export async function columnsOf(table: string): Promise<Set<string>> {
+export async function columnsOf(table: string, sql = pq(table)): Promise<Set<string>> {
   if (!colCache.has(table)) {
-    const rows = await query(`DESCRIBE SELECT * FROM ${pq(table)}`);
+    const rows = await query(`DESCRIBE SELECT * FROM ${sql}`);
     colCache.set(table, new Set(rows.map((r) => String(r.column_name).toUpperCase())));
   }
   return colCache.get(table)!;
 }
 
 export async function bidsLoaded() {
-  return { dayoffer: await has('biddayoffer'), peroffer: await has('bidperoffer_d'), units: await has('dudetailsummary') };
+  const dayoffer = await has('biddayoffer');     // every bid version (monthly archive): prices and rebids
+  const dayofferD = await has('biddayoffer_d');  // final bid per day (daily reports): prices only
+  return {
+    dayoffer, dayofferD, prices: dayoffer || dayofferD,
+    peroffer: await has('bidperoffer_d'), units: await has('dudetailsummary'),
+  };
+}
+
+/** Price-band sources: BIDDAYOFFER (monthly) and/or BIDDAYOFFER_D (daily reports), whichever are loaded. */
+async function priceSource() {
+  const tables = [];
+  if (await has('biddayoffer')) tables.push('biddayoffer');
+  if (await has('biddayoffer_d')) tables.push('biddayoffer_d');
+  if (!tables.length) throw new Error('No bid price data loaded (BIDDAYOFFER or BIDDAYOFFER_D).');
+  const key = tables.join('+');
+  const sql = tables.length === 1
+    ? pq(tables[0])
+    : `read_parquet([${tables.map((t) => `'${DATA}/${t}/**/*.parquet'`).join(', ')}], union_by_name = true)`;
+  return { key, sql };
 }
 
 /** Latest registration per DUID with region, participant, station name and fuel group where loaded. */
@@ -76,7 +94,8 @@ export interface BandsFilter { region?: string; duid?: string }
  * bands fill from cheapest up and are capped by MAXAVAIL, so effective MW = min(BANDAVAILk, MAXAVAIL − lower bands).
  */
 export async function bandsSql(f: BandsFilter) {
-  const dayCols = await columnsOf('biddayoffer');
+  const src = await priceSource();
+  const dayCols = await columnsOf(src.key, src.sql);
   const perCols = await columnsOf('bidperoffer_d');
   const dirDay = dayCols.has('DIRECTION') ? 'DIRECTION' : `'GEN'`;
   const dirPer = perCols.has('DIRECTION') ? 'DIRECTION' : `'GEN'`;
@@ -96,7 +115,7 @@ export async function bandsSql(f: BandsFilter) {
              SETTLEMENTDATE, DUID, ${dirDay} AS dir,
              list_value(${bands.map((b) => `TRY_CAST(PRICEBAND${b} AS DOUBLE)`).join(', ')}) AS prices,
              ${offerDay} AS day_offer
-      FROM ${pq('biddayoffer')}
+      FROM ${src.sql}
       WHERE BIDTYPE = 'ENERGY' AND SETTLEMENTDATE IN ($tday_a, $tday_b)
       ORDER BY SETTLEMENTDATE, DUID, ${dirDay}, ${OFFER_TS(offerDay)} DESC, TRY_CAST(VERSIONNO AS INTEGER) DESC
     ),
@@ -336,4 +355,3 @@ export async function bidDayLoaded(endMs: number) {
 }
 
 export const hasEntryType = async () => (await columnsOf('biddayoffer')).has('ENTRYTYPE');
-
